@@ -1,5 +1,5 @@
 ---
-description: exclude で同期から外したセクションやセッションを、同期に戻す
+description: exclude で同期から外した作業フォルダやセッションを、同期に戻す
 argument-hint: "project [パス|キー] | session <セッションID>"
 allowed-tools: Bash(bash:*)
 disable-model-invocation: true
