@@ -2072,44 +2072,53 @@ def cmd_status(args):
             key, root, len(local_sessions(root)), n, human(dir_size(sd)), ", 除外 {} 件".format(ex) if ex else ""))
 
 
+ITEM_DESC = {"plans": "プランモードのプラン", "file-history": "編集前のスナップショット (チェックポイントの復元)",
+             "mcp": "MCP サーバの設定 (秘密の値は送らない)"}
+
+
+def set_item(cfg, opts, name, on):
+    """共有項目をオン・オフする (opts は共有先の ccshare.json の中身。保存は呼び出し側)。
+    オフにしたものは共有先から消す。戻り値: 表示用の文"""
+    name = (name or "").strip().strip("/\\")
+    if name in LINKED_ITEMS:
+        opts["linked_items"] = dict(opts.get("linked_items", {}), **{name: bool(on)})
+        if not on:
+            remove_linked_data(cfg, name)
+    else:
+        if not name or name in NEVER_ITEMS or re.search(r"[/\\]|^\.\.?$", name):
+            raise RuntimeError("{} は共有できません (~/.claude 直下のファイル名かフォルダ名を指定してください)".format(name))
+        if name in CONFIG_ITEMS:
+            if not on:
+                raise RuntimeError("{} は既定の共有項目なので外せません。".format(name))
+            return "{} は既定で共有しています。".format(name)
+        extra = [i for i in opts.get("extra_items", []) if i != name]
+        if on:
+            extra.append(name)
+        else:
+            d = store_path(cfg) / "config" / name
+            if d.exists():
+                shutil.rmtree(d) if d.is_dir() else d.unlink()
+        opts["extra_items"] = extra
+    return "{} を{}".format(name, "共有します。" if on else "共有しないようにしました (共有先からも削除)。")
+
+
 def cmd_items(args):
     """共有する設定項目の確認・追加・削除。ストアに保存されるので全デバイスで共通になる。"""
     cfg = load_config()
     store_fetch(cfg)
     opts = store_options(cfg)
-    extra = opts.get("extra_items", [])
-    linked = dict(opts.get("linked_items", {}))
     if args.action in ("add", "remove"):
-        name = (args.name or "").strip().strip("/\\")
-        if name in LINKED_ITEMS:
-            linked[name] = args.action == "add"
-            opts["linked_items"] = linked
-            if args.action == "remove":
-                remove_linked_data(cfg, name)
-        else:
-            if not name or name in NEVER_ITEMS or re.search(r"[/\\]|^\.\.?$", name):
-                sys.exit("ccshare: {} は共有できません (~/.claude 直下のファイル名かフォルダ名を指定してください)".format(name))
-            if args.action == "add" and name not in extra and name not in CONFIG_ITEMS:
-                extra.append(name)
-            if args.action == "remove":
-                if name in CONFIG_ITEMS:
-                    sys.exit("ccshare: {} は既定の共有項目なので外せません。".format(name))
-                extra = [i for i in extra if i != name]
-                d = store_path(cfg) / "config" / name
-                if d.exists():
-                    shutil.rmtree(d) if d.is_dir() else d.unlink()
-            opts["extra_items"] = extra
+        set_item(cfg, opts, args.name, args.action == "add")
         save_json(store_path(cfg) / "ccshare.json", opts)
-        store_commit(cfg, "ccshare: items {} {} from {}".format(args.action, name, device_id(cfg)))
+        store_commit(cfg, "ccshare: items {} {} from {}".format(args.action, args.name, device_id(cfg)))
+    extra = opts.get("extra_items", [])
     print("既定: " + ", ".join(CONFIG_ITEMS))
     print("追加: " + (", ".join(extra) or "(なし)"))
     rest = [i for i in OPTIONAL_ITEMS if i not in extra]
     if rest:
         print("追加できる例: " + ", ".join(rest))
-    desc = {"plans": "プランモードのプラン", "file-history": "編集前のスナップショット (チェックポイントの復元)",
-            "mcp": "MCP サーバの設定 (秘密の値は送らない)"}
     for name, on in linked_items(cfg).items():
-        print("{}: {} ({})".format(name, "共有する" if on else "共有しない", desc[name]))
+        print("{}: {} ({})".format(name, "共有する" if on else "共有しない", ITEM_DESC[name]))
 
 
 def remove_linked_data(cfg, name):
@@ -2161,44 +2170,49 @@ def resolve_session(cfg, key, root, target):
     sys.exit("ccshare: {} に当てはまる会話が複数あります: {}".format(target, ", ".join(hits[:10])))
 
 
+def set_excluded(cfg, opts, key, sid=None, excluded=True, root=None):
+    """プロジェクト (sid なし) か会話を同期から外す / 戻す (保存は呼び出し側)。外したものは共有先から消す。
+    戻り値: 表示用の文"""
+    ex = opts.setdefault("exclude", {})
+    if sid is None:
+        cur = set(ex.get("projects", []))
+        ex["projects"] = sorted(cur | {key} if excluded else cur - {key})
+        label = "プロジェクト {}".format(key)
+    else:
+        cur = set(ex.get("sessions", {}).get(key, []))
+        cur = cur | {sid} if excluded else cur - {sid}
+        ex.setdefault("sessions", {})[key] = sorted(cur)
+        if not cur:
+            del ex["sessions"][key]
+        title = ""
+        if root:
+            have = local_sessions(root)
+            if sid in have:
+                title = session_title(read_text(have[sid][0]))
+        label = "会話 {}{}".format(sid, " ({})".format(title) if title else "")
+    if not excluded:
+        return "同期に戻しました: {}。次の push で送ります。".format(label)
+    if sid is None:
+        pd = project_store(cfg, key)
+        gone = pd.is_dir()
+        if gone:
+            shutil.rmtree(pd)
+    else:
+        gone = purge_session(cfg, key, sid)
+    return "同期から除外しました: {}。{}手元のデータはそのままです。".format(
+        label, "共有先からは削除しました。" if gone else "")
+
+
 def cmd_exclude(args):
     """プロジェクト・会話を同期から外す / 戻す。共有先に保存されるので全デバイスで共通。手元の会話は消さない。"""
     cfg = load_config()
     store_fetch(cfg)
-    include = args.cmd == "include"
     if args.what:
         opts = store_options(cfg)
-        ex = opts.setdefault("exclude", {})
         key, root = resolve_project(cfg, args.target if args.what == "project" else args.project)
-        if args.what == "project":
-            cur = set(ex.get("projects", []))
-            cur = cur - {key} if include else cur | {key}
-            ex["projects"] = sorted(cur)
-            label = "プロジェクト {}".format(key)
-        else:
-            sid = resolve_session(cfg, key, root, args.target)
-            cur = set(ex.get("sessions", {}).get(key, []))
-            cur = cur - {sid} if include else cur | {sid}
-            ex.setdefault("sessions", {})[key] = sorted(cur)
-            if not ex["sessions"][key]:
-                del ex["sessions"][key]
-            title = ""
-            if root and sid in local_sessions(root):
-                title = session_title(read_text(local_sessions(root)[sid][0]))
-            label = "会話 {}{}".format(sid, " ({})".format(title) if title else "")
+        sid = resolve_session(cfg, key, root, args.target) if args.what == "session" else None
+        print(set_excluded(cfg, opts, key, sid, excluded=args.cmd == "exclude", root=root))
         save_json(store_path(cfg) / "ccshare.json", opts)
-        if include:
-            print("同期に戻しました: {}。次の push で送ります。".format(label))
-        else:
-            if args.what == "project":
-                pd = project_store(cfg, key)
-                gone = pd.is_dir()
-                if gone:
-                    shutil.rmtree(pd)
-            else:
-                gone = purge_session(cfg, key, sid)
-            print("同期から除外しました: {}。{}手元のデータはそのままです。".format(
-                label, "共有先からは削除しました。" if gone else ""))
         store_commit(cfg, "ccshare: {} {} from {}".format(args.cmd, args.what, device_id(cfg)))
     projects, sessions = exclusions(cfg)
     print("除外しているプロジェクト: " + (", ".join(sorted(projects)) or "(なし)"))
@@ -2293,6 +2307,162 @@ def cmd_prune(args):
         run(["git", "reflog", "expire", "--expire=now", "--all"], cwd=st, check=False)
         run(["git", "gc", "-q", "--prune=now"], cwd=st, check=False)
         print("履歴を作り直しました。手元のコピー: {}".format(human(dir_size(st))))
+
+
+# ---------------------------------------------------------------- 選択式の切り替え (/session-share:choose)
+
+def quick_title(p):
+    """会話のタイトル (AI が付けた題名、無ければ最初の依頼)。全行を JSON として読まずに探す。"""
+    title, prompt = None, None
+    try:
+        files = [p] if p.exists() else part_files(p)
+        for f in files:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if prompt is None and '"type":"user"' in line.replace(" ", "") and '"isMeta":true' not in line:
+                        try:
+                            c = json.loads(line).get("message", {}).get("content")
+                            if isinstance(c, str) and not c.startswith("<"):
+                                prompt = c
+                        except ValueError:
+                            pass
+                    if '-title"' in line or '"summary"' in line:
+                        try:
+                            d = json.loads(line)
+                            title = d.get("aiTitle") or d.get("customTitle") or d.get("summary") or title
+                        except ValueError:
+                            pass
+    except OSError:
+        pass
+    return (title or prompt or "").strip().replace("\n", " ")[:80]
+
+
+def tail_time(p):
+    """会話の最後の timestamp (ファイルの末尾だけ読む)。"""
+    files = [p] if p.exists() else part_files(p)
+    if not files:
+        return ""
+    try:
+        with open(files[-1], "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - 65536))
+            tail = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    for line in reversed(tail.splitlines()):
+        i = line.find('"timestamp":"')
+        if i >= 0:
+            return line[i + 13:i + 29].replace("T", " ")
+    return ""
+
+
+def project_list(cfg):
+    """リンク済み・共有先にある・除外しているプロジェクトをまとめる。"""
+    linked = cfg.get("projects", {})
+    excluded = exclusions(cfg)[0]
+    keys = dict.fromkeys(linked)
+    pdir = store_path(cfg) / "projects"
+    if pdir.is_dir():
+        for d in sorted(pdir.iterdir()):
+            info = load_json(d / "project.json", None)
+            if isinstance(info, dict) and info.get("key"):
+                keys.setdefault(info["key"])
+    for k in sorted(excluded):
+        keys.setdefault(k)
+    out = []
+    for key in keys:
+        sd = project_store(cfg, key) / "sessions"
+        out.append({"key": key, "root": linked.get(key), "excluded": key in excluded,
+                    "shared": len(stored_sessions(sd)), "size": human(dir_size(sd)),
+                    "excluded_sessions": len(excluded_sessions(cfg, key))})
+    return out
+
+
+def session_list(cfg, key):
+    root = cfg.get("projects", {}).get(key)
+    local = local_sessions(root) if root else {}
+    stored = stored_sessions(project_store(cfg, key) / "sessions")
+    excluded = excluded_sessions(cfg, key)
+    rows = []
+    for sid in set(local) | set(stored) | excluded:
+        lp = local.get(sid, (None,))[0]
+        sp = stored.get(sid)
+        src = lp or sp
+        rows.append({
+            "id": sid,
+            "title": quick_title(src) if src else "",
+            "last": tail_time(src) if src else "",
+            "local": lp is not None,
+            "shared": sp is not None,
+            "excluded": sid in excluded,
+            "size": human(lp.stat().st_size if lp else stored_size(sp)) if src else "",
+        })
+    rows.sort(key=lambda r: r["last"], reverse=True)
+    return {"key": key, "root": root, "sessions": rows}
+
+
+def choices_state(cfg):
+    opts = store_options(cfg)
+    extra = opts.get("extra_items", [])
+    items = [{"name": n, "on": on, "desc": ITEM_DESC[n]} for n, on in linked_items(cfg).items()]
+    items += [{"name": n, "on": n in extra, "desc": "~/.claude/" + n} for n in dict.fromkeys(OPTIONAL_ITEMS + extra)]
+    return {"device": cfg.get("device"), "always_shared": CONFIG_ITEMS, "items": items, "projects": project_list(cfg)}
+
+
+def apply_changes(cfg, body):
+    """{"items": {名前: bool}, "projects": {キー: 除外するか}, "sessions": [{"key", "id", "excluded"}]}"""
+    store_fetch(cfg)
+    opts = store_options(cfg)
+    # 途中で失敗して一部だけ反映されないよう、先に確かめる
+    for name, on in (body.get("items") or {}).items():
+        if on:
+            set_item(cfg, json.loads(json.dumps(opts)), name, True)  # 名前の確認だけ (オンにするだけなら何も消さない)
+        elif name in CONFIG_ITEMS:
+            raise RuntimeError("{} は既定の共有項目なので外せません。".format(name))
+    msgs = []
+    for name, on in (body.get("items") or {}).items():
+        msgs.append(set_item(cfg, opts, name, bool(on)))
+    for key, ex in (body.get("projects") or {}).items():
+        msgs.append(set_excluded(cfg, opts, key, None, bool(ex)))
+    for s in body.get("sessions") or []:
+        root = cfg.get("projects", {}).get(s["key"])
+        if not s.get("id"):
+            raise RuntimeError("会話の ID がありません: {}".format(s))
+        sid = resolve_session(cfg, s["key"], root, s["id"])
+        msgs.append(set_excluded(cfg, opts, s["key"], sid, bool(s.get("excluded")), root=root))
+    if msgs:
+        save_json(store_path(cfg) / "ccshare.json", opts)
+        store_commit(cfg, "ccshare: choose from {}".format(device_id(cfg)))
+    return msgs
+
+
+def cmd_choices(args):
+    """今の共有の状態を JSON で出す (選択肢を作るため)。--project を付けるとそのプロジェクトの会話の一覧。"""
+    cfg = load_config()
+    store_fetch(cfg)
+    if args.project:
+        key = args.project
+        if key not in cfg.get("projects", {}) and not project_store(cfg, key).is_dir():
+            key, _root = resolve_project(cfg, args.project)
+        out = session_list(cfg, key)
+        out["total"] = len(out["sessions"])
+        out["sessions"] = out["sessions"][: args.limit]
+    else:
+        out = choices_state(cfg)
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+
+
+def cmd_apply(args):
+    """選んだ変更をまとめて反映する。JSON は引数か標準入力 (-) で渡す:
+    {"items": {名前: 共有するか}, "projects": {キー: 除外するか}, "sessions": [{"key", "id", "excluded"}]}"""
+    cfg = load_config()
+    text = sys.stdin.read() if args.changes in (None, "-") else args.changes
+    try:
+        body = json.loads(text or "{}")
+    except ValueError as e:
+        sys.exit("ccshare: JSON を読めませんでした: {}".format(e))
+    msgs = apply_changes(cfg, body)
+    print("\n".join(msgs) if msgs else "変更はありません。")
 
 
 def cmd_auto(args):
@@ -2402,6 +2572,13 @@ def main():
     a.add_argument("--squash", action="store_true", help="git の履歴を1つにまとめて容量を減らす")
     a.add_argument("--dry-run", action="store_true", help="対象を表示するだけ")
     a.set_defaults(fn=cmd_prune)
+    a = sp.add_parser("choices", help="共有の状態を JSON で出す (/session-share:choose 用)")
+    a.add_argument("--project", help="このプロジェクト (キーかパス) の会話を一覧する")
+    a.add_argument("--limit", type=int, default=40, help="会話をいくつまで出すか (新しい順)")
+    a.set_defaults(fn=cmd_choices)
+    a = sp.add_parser("apply", help="選んだ変更をまとめて反映する (/session-share:choose 用)")
+    a.add_argument("changes", nargs="?", help='JSON。省略か - で標準入力')
+    a.set_defaults(fn=cmd_apply)
     a = sp.add_parser("auto", help="起動時 pull / 終了時 push の自動化 (このデバイス)")
     a.add_argument("state", nargs="?", choices=["on", "off"])
     a.set_defaults(fn=cmd_auto)

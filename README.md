@@ -14,7 +14,7 @@ A Claude Code plugin that shares your **conversation history and settings** betw
 - Also shares Claude Code's per-project auto memory (`~/.claude/projects/<project>/memory/`)
 - Detects API keys, tokens and private keys before pushing and masks them as `[REDACTED:<kind>]` (your local copy is untouched)
 - `/session-share:prune` removes old conversations from the sync repository and can squash its git history to reclaim space
-- `/session-share:exclude` keeps a whole project or a single conversation out of sync
+- `/session-share:exclude` keeps a whole project or a single conversation out of sync, or pick them from choices with `/session-share:choose`
 - Plan-mode plans travel with their conversation. Pre-edit snapshots (file-history) and MCP server settings (without secret values) can be shared too
 
 Project files themselves are expected to be shared with Git. This plugin only shares Claude Code's own data.
@@ -52,6 +52,7 @@ Project files themselves are expected to be shared with Git. This plugin only sh
 | `/session-share:items [add\|remove] <name>` | Add or remove shared settings items (e.g. `add rules`, `add mcp`, `add file-history`) |
 | `/session-share:exclude [project\|session] [target]` | Keep a project or conversation out of sync (no argument: list) |
 | `/session-share:include project\|session [target]` | Undo an exclusion |
+| `/session-share:choose [items\|projects\|sessions]` | Pick shared items, projects and conversations from choices inside Claude Code |
 | `/session-share:auto [on\|off]` | Pull on start / push on exit (per device) |
 | `/session-share:secrets [mask\|warn\|block]` | How to handle secrets found in conversations |
 | `/session-share:slim [hooks\|images] [on\|off]` | Trim hook output and images from the shared copy |
@@ -106,6 +107,7 @@ For settings that must differ per OS (such as a statusLine command), put them in
 - `/session-share:exclude project` keeps the current project out of sync. `/session-share:exclude session` does the same for the current conversation (the one last updated in this project); pass an ID (from `/session-share:list`, a prefix is enough) for another one.
 - Exclusions are stored in the sync repository and apply to every device. Excluded data is deleted from the sync repository; local conversations and memory on each device are kept.
 - `/session-share:exclude` alone lists exclusions. `/session-share:include project` or `/session-share:include session <ID>` brings them back.
+- `/session-share:choose` shows choices inside Claude Code. Pick "shared items", "projects" or "conversations", then pick actions such as "share mcp" or "stop syncing: <conversation title>", and they are applied together. Conversations are listed newest first with title, last update and where they exist (this device / sync repository); type part of a title to find older ones. No commands or conversation IDs to remember.
 
 ## Plans, snapshots and MCP settings
 
@@ -158,6 +160,7 @@ bash tests/folder.sh          # cloud drive (synced folder): sharing, conflict c
 bash tests/setup.sh           # setup with no argument (creates the repository with gh)
 bash tests/large.sh           # splitting large conversations, and recovering from a rejected push
 bash tests/linked.sh          # exclusions, and sharing plans, snapshots and MCP settings
+bash tests/choose.sh          # the listing (choices) and apply commands behind /session-share:choose
 ```
 
 ## License
