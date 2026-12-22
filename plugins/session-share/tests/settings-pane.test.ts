@@ -35,12 +35,27 @@ const PANE = {
 
 const tick = () => new Promise((r) => setTimeout(r, 20))
 
-function stubs(on: any, calls: { argv: readonly string[]; stdin?: string }[], applyResult = { exitCode: 0, stdout: 'mcp を共有します。\n', stderr: '' }) {
+type Run = { exitCode: number; stdout: string; stderr: string }
+const REAL: Run = { exitCode: 0, stdout: 'ccshare-python True\n', stderr: '' }
+
+// pythons: 呼び方 ('python3' / 'python' / 'py -3') ごとの、確認用コードへの答え。無いものは「見つからない」
+function stubs(
+  on: any,
+  calls: { argv: readonly string[]; stdin?: string }[],
+  applyResult: Run = { exitCode: 0, stdout: 'mcp を共有します。\n', stderr: '' },
+  pythons: Record<string, Run> = { python3: REAL },
+) {
   on('session.start', () => ({ cwd: '/w/demo' }))
   on('command.register', () => ({ value: undefined }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('process.run', ($: any, e: any) => {
     calls.push({ argv: e.argv, stdin: e.init?.stdin })
+    const c = e.argv.indexOf('-c')
+    if (c > 0) {
+      const probe = pythons[e.argv.slice(0, c).join(' ')]
+      if (!probe) throw new Error('spawn ' + e.argv[0] + ' ENOENT')
+      return { value: probe }
+    }
     const args = e.argv.slice(e.argv.findIndex((a: string) => a.endsWith('ccshare.py')) + 1)
     if (args[0] === 'apply') return { value: applyResult }
     const out = args.includes('--project') ? SESSIONS : STATE
@@ -105,4 +120,31 @@ test('保存に失敗したら理由を出し、変更を残す', async ($, on) 
   await tick()
   expect(await ui.find({ type: 'Text', text: /保存できませんでした: settings.json は既定の共有項目なので外せません。/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /未保存の変更 1 件/ })).toBeDefined()
+})
+
+test('Windows の Microsoft Store 案内の python3 を避けて py -3 を使う', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls, undefined, {
+    python3: { exitCode: 1, stdout: 'Python', stderr: '' },
+    python: { exitCode: 9009, stdout: '', stderr: 'Python was not found; run without arguments to install from the Microsoft Store' },
+    'py -3': REAL,
+  })
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Button', key: 'item-plans' })).toBeDefined()
+  const run = calls.find((c) => c.argv.some((a) => a.endsWith('ccshare.py')))
+  expect(run?.argv.slice(0, 2)).toEqual(['py', '-3'])
+})
+
+test('Python が無ければ、試した呼び方と一緒に知らせる', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls, undefined, { python3: { exitCode: 1, stdout: 'Python', stderr: '' } })
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /Python 3.8 以上が見つかりません。.*python3: Python/ })).toBeDefined()
+  expect(calls.some((c) => c.argv.some((a) => a.endsWith('ccshare.py')))).toBe(false)
 })
