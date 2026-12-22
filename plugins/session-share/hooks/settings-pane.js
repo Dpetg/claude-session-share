@@ -87,6 +87,20 @@ async function load($) {
   $.ui.invalidate('ui.render')
 }
 
+async function openSettings($) {
+  await $.ui.open({ id: PANE, title: 'session-share 設定', focus: true })
+  status = null
+  void load($)
+}
+
+// この会話を共有しているかの印 (アプリ左側の一覧には出せないので、入力欄の上の帯に出す)
+function badgeText(Text) {
+  if (!badge) return []
+  if (!badge.setup) return [Text({ dimColor: true, children: ['未設定 (/session-share:setup)'] })]
+  if (badge.on) return [Text({ color: 'success', children: [badge.stored ? '● この会話は共有済み' : '● この会話は共有予定'] })]
+  return [Text({ dimColor: true, children: ['○ この会話は共有なし'] })]
+}
+
 async function refreshBadge($) {
   try {
     const sid = await $.session.id()
@@ -230,21 +244,36 @@ export function register(on) {
     return r
   })
 
-  // 入力欄の右に、この会話を共有しているかを出す (Claude Code の中の印。アプリ左側の一覧には出せない)
-  on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
-    if (!badge || !badge.setup || e.props.maxColumns < 12) return next(e)
-    const { Text } = $.ui.resolve(e)
-    if (badge.on) {
-      return Text({ color: 'success', children: [badge.stored ? '● 共有済み' : '● 共有予定'] })
-    }
-    return Text({ dimColor: true, children: ['○ 共有なし'] })
-  })
+
 
   on('command.run', { command: 'session-share-settings' }, async ($) => {
-    await $.ui.open({ id: PANE, title: 'session-share 設定', focus: true })
-    status = null
-    void load($)
+    await openSettings($)
     return {}
+  })
+
+  // 入力欄の上の帯: この会話の共有の状態と、設定画面を開くボタン (コマンドを打たずに開ける)
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey) return next(e)
+    const { Box, Text, Button } = $.ui.resolve(e)
+    return Box({
+      flexDirection: 'row',
+      columnGap: 2,
+      children: [
+        Text({ dimColor: true, children: ['session-share'] }),
+        ...badgeText(Text),
+        Button({ key: 'open-settings', label: '共有の設定を開く', onPress: () => { void openSettings($) } }),
+      ],
+    })
+  })
+
+  // 会話の上で右クリックしたときのメニュー (デスクトップアプリ)
+  on('ui.render', { component: 'ContextMenu' }, async ($, e, next) => {
+    const { Button, Text } = $.ui.resolve(e)
+    return Button({
+      key: 'open-settings',
+      onPress: () => { void openSettings($) },
+      children: ['session-share の設定を開く', Text({ dimColor: true, children: ['共有する会話や、取り込む会話を選ぶ'] })],
+    })
   })
 
   on('ui.render', { component: 'Pane' }, async ($, e, next) => {
