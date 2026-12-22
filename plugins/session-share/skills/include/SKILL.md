@@ -1,6 +1,6 @@
 ---
-description: exclude で同期から外したプロジェクトや会話を、同期に戻す
-argument-hint: "project [パス|キー] | session <会話ID>"
+description: exclude で同期から外したセクションやセッションを、同期に戻す
+argument-hint: "project [パス|キー] | session <セッションID>"
 allowed-tools: Bash(bash:*)
 disable-model-invocation: true
 ---
