@@ -14,7 +14,7 @@ Windows / macOS / Linux、デュアルブートや複数の PC の間で、Claud
 - Claude Code がプロジェクトごとに書き溜める自動メモリ (`~/.claude/projects/<プロジェクト>/memory/`) も共有
 - 送る前に API キー・トークン・秘密鍵を検出し、`[REDACTED:種類]` に置き換える (手元は書き換えない)
 - `/session-share:prune` で共有先から古い会話を外し、git の履歴を作り直して容量を減らせる
-- `/session-share:exclude` でプロジェクト単位・会話単位で同期から外せる。`/session-share:choose` なら選択肢から選んで切り替えられる
+- `/session-share:exclude` でプロジェクト単位・会話単位で同期から外せる。`/session-share-settings` の設定画面で、一覧からチェックを付け外しして切り替えられる
 - プランモードのプランも会話と一緒に共有。編集前のスナップショット (file-history) と MCP サーバの設定 (秘密の値は除く) も選んで共有できる
 
 プロジェクトのファイル自体は Git で共有する前提です。このプラグインが共有するのは Claude Code 側のデータだけです。
@@ -52,6 +52,7 @@ Windows / macOS / Linux、デュアルブートや複数の PC の間で、Claud
 | `/session-share:items [add\|remove] <名前>` | 共有する設定項目の追加・削除 (例: `add rules`, `add mcp`, `add file-history`) |
 | `/session-share:exclude [project\|session] [対象]` | プロジェクト・会話を同期から外す (引数なしで一覧) |
 | `/session-share:include project\|session [対象]` | 除外を取り消す |
+| `/session-share-settings` | 設定画面を開く (共有する項目・プロジェクト・会話を一覧でオン・オフして保存) |
 | `/session-share:choose [items\|projects\|sessions]` | 共有する項目・プロジェクト・会話を選択肢から選んで切り替える |
 | `/session-share:auto [on\|off]` | 起動時 pull / 終了時 push の自動化 (デバイスごと) |
 | `/session-share:secrets [mask\|warn\|block]` | 会話に含まれる秘密情報の扱い |
@@ -107,6 +108,7 @@ OS ごとに変えたい設定 (statusLine のコマンドなど) は、共有�
 - `/session-share:exclude project` で今のプロジェクトを、`/session-share:exclude session` で今の会話 (このプロジェクトで最後に更新した会話) を同期から外します。別の会話は `/session-share:exclude session <ID>` (ID は `/session-share:list` で確認、先頭の数文字でも可)。
 - 除外は共有先に保存され、全デバイスに効きます。除外したものは共有先から削除しますが、各デバイスの手元の会話やメモリはそのまま残ります。
 - `/session-share:exclude` だけで一覧、`/session-share:include project` / `/session-share:include session <ID>` で同期に戻します。
+- `/session-share-settings` を実行すると、Claude Code の中に設定画面が開きます (デスクトップアプリの Code タブ・ターミナル・VS Code)。「共有する項目」「プロジェクト」「会話」のタブで、それぞれをクリック (ターミナルでは Ctrl+X → Tab で画面に移り、Tab と Enter) してチェックを付け外しし、「保存」でまとめて反映します。会話のタブではプロジェクトを選び、題名・最終更新・場所 (このデバイス / 共有先) を見ながら選べ、題名で絞り込めます。この画面は Claude Code の mods の仕組みで動くので、Claude Code 2.1.287 以上 (デスクトップアプリは Code タブの `/status` で 2.1.286 以上) が必要です。
 - `/session-share:choose` を実行すると、Claude Code の中に選択肢が出ます。「共有する項目」「プロジェクト」「会話」を選び、続けて「mcp を共有する」「同期しない: <会話の題名>」のような操作を複数選ぶと、まとめて反映します。会話は新しい順に題名・最終更新・場所 (このデバイス / 共有先) 付きで並び、見つからなければ題名の一部を入力して探せます。コマンドや会話 ID を覚える必要はありません。
 
 ## プラン・スナップショット・MCP 設定
@@ -160,7 +162,8 @@ bash tests/folder.sh          # クラウドドライブ (同期フォルダ) �
 bash tests/setup.sh           # 引数なしの setup (gh でリポジトリを用意)
 bash tests/large.sh           # 大きな会話の分割と、push を拒否されたときの立ち直り
 bash tests/linked.sh          # 同期の除外、プラン・スナップショット・MCP 設定の共有
-bash tests/choose.sh          # 選択式の切り替えが使う一覧 (choices) と反映 (apply)
+bash tests/choose.sh          # 設定画面と選択式の切り替えが使う一覧 (choices) と反映 (apply)
+(cd plugins/session-share && claude plugin test)   # 設定画面 (mods) の操作と保存
 ```
 
 ## ライセンス

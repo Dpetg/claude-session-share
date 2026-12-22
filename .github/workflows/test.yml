@@ -30,3 +30,15 @@ jobs:
       - run: bash tests/folder.sh
       - run: bash tests/linked.sh
       - run: bash tests/choose.sh
+  settings-pane:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install -g @anthropic-ai/claude-code
+      - run: claude --version
+      - run: claude plugin validate plugins/session-share
+      - run: claude plugin test
+        working-directory: plugins/session-share
