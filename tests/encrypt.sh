@@ -83,7 +83,7 @@ dev A python3 "$S" encrypt key --show | grep -E '^ccsk1-' >/dev/null || fail "--
 dev B python3 "$S" encrypt import --file - < "$T/key.txt" | grep -F "復号できました" >/dev/null || fail "鍵の取り込み"
 (cd "$PB" && dev B python3 "$S" pull) >/dev/null
 grep -F confidential-alpha "$DB/s1.jsonl" >/dev/null || fail "暗号化した共有先から取り込めない"
-[ "$(wc -l < "$DB/big.jsonl")" = 40 ] || fail "分割した会話が復元されない"
+[ "$(wc -l < "$DB/big.jsonl")" -eq 40 ] || fail "分割した会話が復元されない"
 grep -F '"cwd":"'"$PB"'"' "$DB/s1.jsonl" >/dev/null || fail "パスが B のものになっていない"
 grep -F "confidential-charlie" "$DB/memory/MEMORY.md" >/dev/null || fail "メモリが取り込まれない"
 grep -F "dark-secret-theme" "$T/B/home/.claude/settings.json" >/dev/null || fail "設定が取り込まれない"
@@ -140,7 +140,7 @@ OUT=$(dev A python3 "$S" encrypt on --squash); echo "$OUT"
 echo "$OUT" | grep -F "履歴を作り直しました" >/dev/null || fail "履歴の作り直し"
 noplain "$T/remote.git" confidential-alpha confidential-bravo confidential-charlie confidential-delta confidential-echo \
   dark-secret-theme secret-app devA devB "$PA" "$PB"
-[ "$(git -C "$T/remote.git" rev-list --all | wc -l)" = 1 ] || fail "履歴が 1 つにまとまっていない"
+[ "$(git -C "$T/remote.git" rev-list --all | wc -l)" -eq 1 ] || fail "履歴が 1 つにまとまっていない"
 conv B "$PB" b4 "after squash"
 (cd "$PB" && dev B python3 "$S" push --no-settings) > "$T/o.txt" 2>&1; cat "$T/o.txt"
 (cd "$PA" && dev A python3 "$S" pull --no-settings) >/dev/null
