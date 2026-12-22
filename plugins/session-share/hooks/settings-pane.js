@@ -25,6 +25,11 @@ let python = null // 動いた Python の呼び方
 let sessionCwd = null // このセッションのフォルダ
 let badge = null // このセッションを共有しているか (ccshare shared の結果)。入力欄の上の帯に出す
 let opening = null // デスクトップアプリで開いているセッションの ID
+// プラグインの更新: ccshare update --check の結果 / 'checking'。updating は更新中、updated は更新した結果
+let upd = null
+let updating = false
+let updated = null // { old, new, message } / { error: [...] }
+let myVersion = null // このプラグインの版 (plugin.json)
 
 // ---------------------------------------------------------------- ccshare.py の呼び出し
 
@@ -94,6 +99,7 @@ async function openSettings($) {
   await $.ui.open({ id: PANE, title: 'session-share 設定', focus: true })
   status = null
   void load($)
+  if (!upd || upd.error) void checkUpdate($, false)
 }
 
 // このセッションを共有しているかの印 (アプリ左側の一覧には出せないので、入力欄の上の帯に出す)
@@ -200,6 +206,56 @@ async function openInDesktop($, x) {
   $.ui.invalidate('ui.render')
 }
 
+// ---------------------------------------------------------------- プラグインの更新
+
+// 新しい版があるかを確かめる (12 時間以内に確かめていれば、その結果を使う)。失敗してもほかの機能は止めない
+async function checkUpdate($, force) {
+  if (upd === 'checking' || updating) return
+  upd = 'checking'
+  $.ui.invalidate('ui.render')
+  try {
+    const r = await ccshare($, ['update', '--check', '--json', ...(force ? ['--force'] : [])], undefined, 90000)
+    if (r.exitCode !== 0) throw new Error(errorText(r))
+    upd = JSON.parse(r.stdout)
+  } catch (err) {
+    upd = { current: myVersion, error: '新しい版を確かめられませんでした: ' + String(err.message || err) }
+  }
+  $.ui.invalidate('ui.render')
+}
+
+// 利用者がボタンを押したときだけ更新する (公式の claude plugin marketplace update / claude plugin update)
+async function runUpdate($) {
+  if (updating) return
+  updating = true
+  updated = null
+  $.ui.invalidate('ui.render')
+  try {
+    const r = await ccshare($, ['update', '--json'], undefined, 600000)
+    if (r.exitCode !== 0) throw new Error(errorText(r))
+    updated = JSON.parse(r.stdout)
+    if (updated.updated && upd && typeof upd === 'object') upd = { ...upd, update: false, installed_version: updated.new }
+  } catch (err) {
+    updated = { error: String(err.message || err).split('\n') }
+  }
+  updating = false
+  $.ui.invalidate('ui.render')
+}
+
+// 更新した版をこのセッションで使う (/reload-plugins)。この画面も新しい版で開き直る
+async function reloadPlugins($) {
+  try {
+    await $.command.run({ command: 'reload-plugins' })
+  } catch (err) {
+    updated = { ...(updated || {}), error: ['自動で反映できませんでした: ' + String(err.message || err), '入力欄で /reload-plugins と打つか、アプリを開き直してください。'] }
+    $.ui.invalidate('ui.render')
+  }
+}
+
+// 新しい版があるか / 更新済みで反映待ちか
+const updateReady = () => !!(upd && typeof upd === 'object' && upd.update)
+const reloadReady = () => !!((updated && updated.updated) || (upd && typeof upd === 'object' && upd.installed_version && !upd.update))
+const pendingVersion = () => (updated && updated.new) || (upd && upd.installed_version)
+
 // ---------------------------------------------------------------- 変更の管理
 
 function changeCount() {
@@ -273,7 +329,12 @@ export function register(on) {
     })
     const r = await next(e)
     sessionCwd = (r && r.cwd) || e.cwd || null
-    void refreshBadge($)
+    try {
+      myVersion = JSON.parse(await $.fs.read($.plugin.root + '/.claude-plugin/plugin.json')).version
+    } catch (err) {
+      myVersion = null
+    }
+    void refreshBadge($).then(() => checkUpdate($, false))
     return r
   })
 
@@ -294,7 +355,12 @@ export function register(on) {
       children: [
         Text({ dimColor: true, children: ['session-share'] }),
         ...badgeText(Text),
-        Button({ key: 'open-settings', label: '共有の設定を開く', onPress: () => { void openSettings($) } }),
+        ...(reloadReady()
+          ? [Text({ color: 'warning', children: ['v' + pendingVersion() + ' に更新済み (/reload-plugins で反映)'] })]
+          : updateReady()
+          ? [Text({ color: 'warning', children: ['新しい版 v' + upd.latest + ' があります'] })]
+          : []),
+        Button({ key: 'open-settings', label: updateReady() ? '設定を開いて更新する' : '共有の設定を開く', onPress: () => { void openSettings($) } }),
       ],
     })
   })
@@ -471,11 +537,56 @@ export function register(on) {
         ],
       })
 
+    // いちばん上の行: 版と、新しい版のお知らせ・更新ボタン
+    const updateBox = () => {
+      const cur = 'session-share v' + ((upd && upd.current) || myVersion || '?')
+      const row = (children) => Box({ flexDirection: 'row', columnGap: 2, children })
+      const lines = []
+      if (updating) return [Progress({ label: '更新しています… (claude plugin update)' })]
+      if (updated && updated.error) for (const l of updated.error) lines.push(Text({ color: 'error', children: [l] }))
+      if (reloadReady()) {
+        return [
+          row([
+            Text({ color: 'success', children: ['v' + pendingVersion() + ' に更新しました。'] }),
+            Button({ key: 'reload-plugins', label: '今すぐ反映する', variant: 'primary', onPress: () => { void reloadPlugins($) } }),
+          ]),
+          Text({ dimColor: true, children: ['「今すぐ反映する」は入力欄で /reload-plugins と打つのと同じです。反映されないときは、アプリを開き直してください。'] }),
+          ...lines,
+        ]
+      }
+      if (upd === null || upd === 'checking') return [row([Text({ dimColor: true, children: [cur] }), Progress({ label: '新しい版を確かめています…' })]), ...lines]
+      if (upd.error) {
+        return [
+          row([
+            Text({ dimColor: true, children: [cur + ' · ' + (upd.installed === false ? upd.error : '新しい版を確かめられませんでした (オフラインかもしれません)')] }),
+            ...(upd.installed === false ? [] : [Button({ key: 'check-update', plain: true, label: 'もう一度確かめる', onPress: () => { void checkUpdate($, true) } })]),
+          ]),
+          ...lines,
+        ]
+      }
+      if (!upd.update) {
+        return [row([Text({ dimColor: true, children: [cur + ' (最新)'] }), Button({ key: 'check-update', plain: true, label: '新しい版を確かめる', onPress: () => { void checkUpdate($, true) } })]), ...lines]
+      }
+      return [
+        row([
+          Text({ color: 'warning', children: ['新しい版 v' + upd.latest + ' があります (今は v' + upd.current + ')'] }),
+          ...(upd.claude ? [Button({ key: 'run-update', label: '更新する', variant: 'primary', onPress: () => { void runUpdate($) } })] : []),
+        ]),
+        upd.claude
+          ? Text({ dimColor: true, children: ['更新しても、共有の設定やセッションはそのままです。'] })
+          : Text({ dimColor: true, children: ['claude コマンドが見つからないので、ここからは更新できません。ターミナル (Windows は PowerShell) で「claude plugin marketplace update ' + upd.marketplace + '」と「claude plugin update ' + upd.plugin + '」を実行し、入力欄で /reload-plugins と打ってください。claude コマンドは https://code.claude.com/docs/en/setup から入れられます。'] }),
+        ...lines,
+      ]
+    }
+
     const rows = []
     if (term && !e.props.isFocused) {
       rows.push(Text({ dimColor: true, children: ['Ctrl+X → Tab でこの画面を操作 (入力欄の上の帯に移ったら、もう一度 Ctrl+X → Tab)。Tab で移動、Enter で切り替え、Esc で入力欄に戻る'] }))
     }
 
+    // /reload-plugins で新しい版に入れ替わった直後は、まだ何も読んでいない
+    if (!data && !loading && !status) void load($)
+    if (upd === null) void checkUpdate($, false)
     if (data && loading && !busy) rows.push(Progress({ label: '読み込み直しています…' }))
     if (!data) {
       rows.push(loading ? Progress({ label: '共有の状態を読み込んでいます…' }) : Text({ dimColor: true, children: ['共有の状態を読み込めませんでした。'] }))
@@ -694,6 +805,7 @@ export function register(on) {
       flexDirection: 'column',
       rowGap: 1,
       children: [
+        Box({ flexDirection: 'column', children: updateBox() }),
         Box({
           flexDirection: 'row',
           columnGap: 3,

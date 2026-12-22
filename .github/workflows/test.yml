@@ -34,6 +34,7 @@ jobs:
       - run: bash tests/local.sh
       - run: bash tests/pull.sh
       - run: bash tests/open.sh
+      - run: bash tests/update.sh
   settings-pane:
     runs-on: ubuntu-latest
     steps:

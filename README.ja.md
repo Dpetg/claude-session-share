@@ -16,6 +16,7 @@ Windows / macOS / Linux、デュアルブートや複数の PC の間で、Claud
 - `/session-share:prune` で共有先から古いセッションを外し、git の履歴を作り直して容量を減らせる
 - `/session-share:exclude` で作業フォルダ単位・セッション単位で同期から外せる。`/session-share-settings` の設定画面で、一覧からチェックを付け外しして切り替えられる
 - プランモードのプランもセッションと一緒に共有。編集前のスナップショット (file-history) と MCP サーバの設定 (秘密の値は除く) も選んで共有できる
+- 新しい版が出たら設定画面と入力欄の上の帯で知らせ、設定画面の「更新する」ボタンで更新できる ([プラグインを更新する](#プラグインを更新する))
 
 作業フォルダのファイル自体は Git で共有する前提です。このプラグインが共有するのは Claude Code 側のデータだけです。
 
@@ -60,6 +61,7 @@ Windows / macOS / Linux、デュアルブートや複数の PC の間で、Claud
 | `/session-share:slim [hooks\|images] [on\|off]` | 共有先のコピーからフックの出力・画像を削る |
 | `/session-share:prune [--older-than 日数] [--squash]` | 共有先から古いセッションを外す / 履歴を作り直す |
 | `/session-share:status` | 状態の確認 |
+| `/session-share:update [--check]` | プラグインの新しい版を確かめて更新する (`--check` は確かめるだけ) |
 
 ### デスクトップアプリで再開する
 
@@ -70,6 +72,14 @@ Windows / macOS / Linux、デュアルブートや複数の PC の間で、Claud
 - デスクトップアプリの入力欄で `/resume` と打ち、一覧から選ぶ (アプリの機能)。
 
 前の 2 つは、Claude Code の公式のコマンド `claude --desktop --resume <ID>` をそのセッションの作業フォルダで実行します。開いたセッションはアプリの左の一覧に加わり、続きから再開できます。session-share はアプリのファイルを書き換えません。使うには、`claude` コマンド (Claude Code v2.1.285 以上) が入っていて、Claude のサブスクリプション (Pro / Max など) でサインインしている必要があります。ほかのターミナルやバックグラウンドで動いているセッションは開けません。うまく開けないときは、表示されるコマンドをターミナルで実行すると理由がわかります。
+
+### プラグインを更新する
+
+新しい版が出ると、入力欄の上の帯に「新しい版 vX.Y.Z があります」と出ます。帯のボタンで設定画面を開き、いちばん上の「更新する」を押すと更新し、続けて「今すぐ反映する」を押すと、開き直さずに新しい版に切り替わります (入力欄で `/reload-plugins` と打つのと同じで、デスクトップアプリでも使えます)。反映されないときはアプリを開き直してください。共有の設定やセッションはそのままです。
+
+- 新しい版があるかは、Claude Code を開いたときと設定画面を開いたときに確かめます (12 時間に 1 回まで。「新しい版を確かめる」で今すぐ確かめ直せます)。読むのはマーケットプレイスの `plugin.json` だけです。オフラインで確かめられなくても、ほかの機能はそのまま使えます。
+- 更新するのは、ボタンを押したとき (または `/session-share:update` を実行したとき) だけです。中では Claude Code の公式のコマンド `claude plugin marketplace update claude-session-share` と `claude plugin update session-share@claude-session-share` を実行します。
+- `claude` コマンドは PATH から探し、無ければ今動いている Claude Code (デスクトップアプリに入っているものを含む) を使います。どちらも見つからないときは、設定画面に手で更新する手順を出します。ターミナル (Windows は PowerShell) で上の 2 行を実行し、`/reload-plugins` と打つか、アプリを開き直してください。`claude` コマンドは [Claude Code のセットアップ](https://code.claude.com/docs/en/setup) から入れられます。
 
 ## クラウドドライブを使う
 
@@ -179,6 +189,7 @@ bash tests/setup.sh           # 引数なしの setup (gh でリポジトリを�
 bash tests/large.sh           # 大きなセッションの分割と、push を拒否されたときの立ち直り
 bash tests/linked.sh          # 同期の除外、プラン・スナップショット・MCP 設定の共有
 bash tests/choose.sh          # 設定画面と選択式の切り替えが使う一覧 (choices) と反映 (apply)
+bash tests/update.sh          # プラグインの新しい版の確認と更新 (claude plugin update)
 (cd plugins/session-share && claude plugin test)   # 設定画面 (mods) の操作と保存
 ```
 
