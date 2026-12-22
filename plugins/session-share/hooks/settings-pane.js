@@ -396,7 +396,7 @@ export function register(on) {
         },
         children: [
           INDENT + mark(cur) + (x.title || '(題名なし)'),
-          Text({ dimColor: true, children: ['  ' + [x.last || '—', extra, x.id.slice(0, 8), where2, x.size].filter(Boolean).join(' · ')] }),
+          Text({ dimColor: true, children: ['  ' + [x.last || '—', extra || (x.section ? 'セクション ' + x.section : ''), x.id.slice(0, 8), where2, x.size].filter(Boolean).join(' · ')] }),
           ...changedTag(k in pending.sessions),
         ],
       })
@@ -566,7 +566,7 @@ export function register(on) {
       }
     } else if (tab === 'pull') {
       const stored = data.projects.filter((p) => Object.keys(p.devices || {}).length)
-      rows.push(Text({ dimColor: true, children: ['共有先にある作業フォルダとセッションを、このデバイスに取り込みます。▸ で開くと、各デバイスでの場所とセッションが並びます。取り込み済みのセッションは pull のたびに更新し、まだ取り込んでいないセッションはチェックを付けたものだけを取り込みます。作業フォルダにチェックを付けると、新しいセッションもすべて自動で取り込みます。'] }))
+      rows.push(Text({ dimColor: true, children: ['共有先にある作業フォルダとセッションを、このデバイスに取り込みます。▸ で開くと、各デバイスでの場所とセッションが並びます (共有したデバイスでデスクトップアプリのセクションに入っていたセッションには、そのセクションの名前も出ます)。取り込み済みのセッションは pull のたびに更新し、まだ取り込んでいないセッションはチェックを付けたものだけを取り込みます。作業フォルダにチェックを付けると、新しいセッションもすべて自動で取り込みます。'] }))
       if (!stored.length) {
         rows.push(Text({ children: ['共有先に作業フォルダがありません。ほかのデバイスで共有すると、ここに並びます。'] }))
       } else {
@@ -597,7 +597,7 @@ export function register(on) {
                 },
                 children: [
                   (allOn ? mark(true) : linked || picks ? modeMark('some') : mark(false)) + folderName(p),
-                  Text({ dimColor: true, children: ['  ' + state + (linked ? ' · ' + p.root : '')] }),
+                  Text({ dimColor: true, children: ['  ' + state + (linked ? ' · ' + p.root : '') + (p.sections && p.sections.length ? ' · セクション: ' + p.sections.join('、') : '')] }),
                   ...changedTag(!!pe && pe.all !== undefined),
                 ],
               }),
@@ -643,7 +643,7 @@ export function register(on) {
             },
             children: [
               INDENT + mark(yes) + (x.title || '(題名なし)'),
-              Text({ dimColor: true, children: ['  ' + [x.last || '—', x.id.slice(0, 8), x.size, note].filter(Boolean).join(' · ')] }),
+              Text({ dimColor: true, children: ['  ' + [x.last || '—', x.section ? 'セクション ' + x.section : '', x.id.slice(0, 8), x.size, note].filter(Boolean).join(' · ')] }),
               ...changedTag(picked),
             ],
           })

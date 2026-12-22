@@ -16,7 +16,7 @@ const STATE = {
     { key: 'example.com/me/local', root: '/w/local', linked: false, local: 2, mode: 'none', selected: 0, excluded: false, shared: 0, size: '0 B', excluded_sessions: 0 },
     { key: 'example.com/me/notes', root: null, linked: false, local: 0, mode: 'none', selected: 0, excluded: true, shared: 0, size: '0 B', excluded_sessions: 0 },
     { key: 'example.com/me/remote', root: null, linked: false, local: 0, mode: 'all', selected: 0, excluded: false, shared: 2, size: '2 KB', excluded_sessions: 0,
-      devices: { 'win-pc': 'C:\\Users\\me\\Git\\remote' }, pull: null, suggest: '/Users/me/Git/remote' },
+      devices: { 'win-pc': 'C:\\Users\\me\\Git\\remote' }, pull: null, suggest: '/Users/me/Git/remote', sections: ['事務所の仕事'] },
   ],
 }
 const SESSIONS: Record<string, unknown> = {
@@ -37,7 +37,7 @@ const SESSIONS: Record<string, unknown> = {
     pull: null,
     total: 2,
     sessions: [
-      { id: 'r2-eeeeeeee', title: 'Windows で始めた会話 2', last: '2026-12-06 10:00', local: false, shared: true, excluded: false, on: true, pick: false, size: '1 KB' },
+      { id: 'r2-eeeeeeee', title: 'Windows で始めた会話 2', last: '2026-12-06 10:00', local: false, shared: true, excluded: false, on: true, pick: false, size: '1 KB', section: '事務所の仕事' },
       { id: 'r1-ffffffff', title: 'Windows で始めた会話 1', last: '2026-12-05 10:00', local: false, shared: true, excluded: false, on: true, pick: false, size: '1 KB' },
     ],
   },
@@ -318,6 +318,9 @@ test('共有先の作業フォルダを開き、取り込み先を決めて、�
   await tick()
   await ui.press({ key: 'tab-pull' })
   expect(await ui.find({ type: 'Text', text: /win-pc での場所: C:\\Users\\me\\Git\\remote/ })).toBeDefined()
+  // 共有したデバイスのセクションの名前も出る
+  expect(await ui.find({ key: 'pull-project-example.com/me/remote', text: /セクション: 事務所の仕事/ })).toBeDefined()
+  expect(await ui.find({ key: 'pull-r2-eeeeeeee', text: /セクション 事務所の仕事/ })).toBeDefined()
   expect(await ui.find({ key: 'pull-root-example.com/me/remote' })).toBeDefined()
   await ui.input({ key: 'pull-root-example.com/me/remote', text: '/Users/me/projects/remote', kind: 'change' })
   expect(await ui.find({ type: 'Text', text: '変更はありません' })).toBeDefined()
