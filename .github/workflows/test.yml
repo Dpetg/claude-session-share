@@ -12,6 +12,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python tests/test_paths.py
+      - run: python tests/test_open.py
   e2e:
     strategy:
       matrix:
@@ -32,6 +33,7 @@ jobs:
       - run: bash tests/choose.sh
       - run: bash tests/local.sh
       - run: bash tests/pull.sh
+      - run: bash tests/open.sh
   settings-pane:
     runs-on: ubuntu-latest
     steps:

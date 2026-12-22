@@ -24,6 +24,7 @@ let shown = {} // 作業フォルダのキー -> 並べるセッションの数 
 let python = null // 動いた Python の呼び方
 let sessionCwd = null // このセッションのフォルダ
 let badge = null // このセッションを共有しているか (ccshare shared の結果)。入力欄の上の帯に出す
+let opening = null // デスクトップアプリで開いているセッションの ID
 
 // ---------------------------------------------------------------- ccshare.py の呼び出し
 
@@ -179,6 +180,23 @@ async function save($) {
     status = { kind: 'error', lines: ['保存できませんでした: ' + (err.message || err), '変更は残っています。'] }
   }
   busy = false
+  $.ui.invalidate('ui.render')
+}
+
+// 取り込んだセッションを Claude デスクトップアプリで開く (公式の claude --desktop --resume を ccshare open が呼ぶ)
+async function openInDesktop($, x) {
+  if (opening) return
+  opening = x.id
+  status = null
+  $.ui.invalidate('ui.render')
+  try {
+    const r = await ccshare($, ['open', x.id], undefined, 120000)
+    if (r.exitCode !== 0) throw new Error(errorText(r))
+    status = { kind: 'ok', lines: ['デスクトップアプリで開きました: ' + (x.title || x.id.slice(0, 8)), 'アプリに切り替えると、続きから再開できます。左の一覧にも残ります。'] }
+  } catch (err) {
+    status = { kind: 'error', lines: String(err.message || err).split('\n') }
+  }
+  opening = null
   $.ui.invalidate('ui.render')
 }
 
@@ -381,13 +399,30 @@ export function register(on) {
       }
     }
 
+    // このデバイスにあるセッションの行の横に「デスクトップアプリで開く」を置く
+    const withOpen = (x, row) =>
+      x.local
+        ? Box({
+            flexDirection: 'row',
+            columnGap: 2,
+            children: [
+              row,
+              Button({
+                key: 'open-' + x.id,
+                plain: true,
+                label: opening === x.id ? '開いています…' : 'デスクトップアプリで開く',
+                onPress: () => { void openInDesktop($, x) },
+              }),
+            ],
+          })
+        : row
     // 共有タブのセッションの 1 行 (作業フォルダごと・セクションごとの両方で使う)
     const shareSessionRow = (p, x, extra = '') => {
       const k = x.key ? x.key + '\n' + x.id : p.key + '\n' + x.id
       const base = p ? sessionBase(p, x) : x.on
       const cur = k in pending.sessions ? pending.sessions[k] : base
       const where2 = [x.local ? 'このデバイス' : '', x.shared ? '共有先' : ''].filter(Boolean).join('・')
-      return Button({
+      return withOpen(x, Button({
         key: 'session-' + x.id,
         plain: true,
         onPress: () => {
@@ -399,7 +434,7 @@ export function register(on) {
           Text({ dimColor: true, children: ['  ' + [x.last || '—', extra || (x.section ? 'セクション ' + x.section : ''), x.id.slice(0, 8), where2, x.size].filter(Boolean).join(' · ')] }),
           ...changedTag(k in pending.sessions),
         ],
-      })
+      }))
     }
     // セッションを今の (保存前の変更も含めた) 共有の有無にする
     const sessionOn = (x) => {
@@ -566,7 +601,7 @@ export function register(on) {
       }
     } else if (tab === 'pull') {
       const stored = data.projects.filter((p) => Object.keys(p.devices || {}).length)
-      rows.push(Text({ dimColor: true, children: ['共有先にある作業フォルダとセッションを、このデバイスに取り込みます。▸ で開くと、各デバイスでの場所とセッションが並びます (共有したデバイスでデスクトップアプリのセクションに入っていたセッションには、そのセクションの名前も出ます)。取り込み済みのセッションは pull のたびに更新し、まだ取り込んでいないセッションはチェックを付けたものだけを取り込みます。作業フォルダにチェックを付けると、新しいセッションもすべて自動で取り込みます。'] }))
+      rows.push(Text({ dimColor: true, children: ['共有先にある作業フォルダとセッションを、このデバイスに取り込みます。▸ で開くと、各デバイスでの場所とセッションが並びます (共有したデバイスでデスクトップアプリのセクションに入っていたセッションには、そのセクションの名前も出ます)。取り込み済みのセッションは pull のたびに更新し、まだ取り込んでいないセッションはチェックを付けたものだけを取り込みます。作業フォルダにチェックを付けると、新しいセッションもすべて自動で取り込みます。取り込み済みのセッションは「デスクトップアプリで開く」で、Claude デスクトップアプリから続きを再開できます。'] }))
       if (!stored.length) {
         rows.push(Text({ children: ['共有先に作業フォルダがありません。ほかのデバイスで共有すると、ここに並びます。'] }))
       } else {
@@ -630,7 +665,7 @@ export function register(on) {
           const picked = !!(pe && pe.sessions[x.id])
           const yes = x.local || x.pick || allOn || picked
           const note = x.local ? '取り込み済み (更新します)' : allOn ? '自動で取り込みます' : x.pick ? '取り込むセッションに選んでいます' : ''
-          return Button({
+          return withOpen(x, Button({
             key: 'pull-' + x.id,
             plain: true,
             onPress: () => {
@@ -646,7 +681,7 @@ export function register(on) {
               Text({ dimColor: true, children: ['  ' + [x.last || '—', x.section ? 'セクション ' + x.section : '', x.id.slice(0, 8), x.size, note].filter(Boolean).join(' · ')] }),
               ...changedTag(picked),
             ],
-          })
+          }))
         }, (x) => x.shared || x.local)
       }
     }

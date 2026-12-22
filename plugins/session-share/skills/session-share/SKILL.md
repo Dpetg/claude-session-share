@@ -14,6 +14,7 @@ description: Claude Code のセッション履歴と設定を Windows / macOS / 
 | `/session-share:pull` | 他のデバイスのセッションと設定を取り込む |
 | `/session-share:push` | このデバイスのセッションと設定を送る |
 | `/session-share:list` | 共有されているセッションの一覧 |
+| `/session-share:open [ID]` | 取り込んだセッションを Claude デスクトップアプリで開く |
 | `/session-share:verify` | ファイルが他のデバイスと一致しているか |
 | `/session-share:items` | 共有する設定項目の追加・削除 (例: `add rules`, `add mcp`, `add file-history`) |
 | `/session-share:exclude` | 作業フォルダ・セッションを同期から外す (`project` / `session [ID]`) |

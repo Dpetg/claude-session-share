@@ -40,7 +40,7 @@ Project files themselves are expected to be shared with Git. This plugin only sh
    - To use a cloud drive, run `/session-share:setup onedrive` (or `dropbox`, `gdrive`, `icloud`, `box`). It finds that drive's synced folder on the device and uses a `claude-sessions` folder inside it. If it can't find it, pass the path instead: `/session-share:setup "D:\OneDrive\claude-sessions"`
    - To use git without gh, pass the URL of an empty **private** repository: `/session-share:setup https://github.com/<you>/claude-sessions`
 2. For other projects, run `/session-share:push` once in their directory; after that they sync automatically.
-3. Open a pulled conversation with `claude --resume` (or `/resume`).
+3. Open a pulled conversation with `claude --resume` (or `/resume`). To continue it in the Claude desktop app, press "デスクトップアプリで開く" (open in the desktop app) next to it in the settings pane, or run `/session-share:open <ID>` (see [Resume in the desktop app](#resume-in-the-desktop-app)).
 
 | Command | What it does |
 |---|---|
@@ -48,6 +48,7 @@ Project files themselves are expected to be shared with Git. This plugin only sh
 | `/session-share:pull` | Pull conversations and settings from other devices |
 | `/session-share:push` | Push this device's conversations and settings |
 | `/session-share:list` | List shared conversations |
+| `/session-share:open [ID]` | Open a pulled conversation in the Claude desktop app (default: the one last updated in this project) |
 | `/session-share:verify` | Check that project files match the device that pushed last |
 | `/session-share:items [add\|remove] <name>` | Add or remove shared settings items (e.g. `add rules`, `add mcp`, `add file-history`) |
 | `/session-share:exclude [project\|session] [target]` | Keep a project or conversation out of sync (no argument: list) |
@@ -59,6 +60,16 @@ Project files themselves are expected to be shared with Git. This plugin only sh
 | `/session-share:slim [hooks\|images] [on\|off]` | Trim hook output and images from the shared copy |
 | `/session-share:prune [--older-than DAYS] [--squash]` | Remove old conversations from the sync repository / squash its history |
 | `/session-share:status` | Show the current state |
+
+### Resume in the desktop app
+
+Pulled conversations can also be continued in the Code tab of the Claude desktop app. Open one in any of these ways:
+
+- In the settings pane (`/session-share-settings`), press "デスクトップアプリで開く" next to a conversation that is on this device, in the pull tab or the share tab.
+- Run `/session-share:open <ID>` (find the ID with `/session-share:list`; a prefix is enough). It works from Claude Code in a terminal and from the desktop app.
+- Type `/resume` in the desktop app's prompt box and pick it from the list (a feature of the app).
+
+The first two run Claude Code's official `claude --desktop --resume <ID>` in the conversation's folder. The conversation joins the app's sidebar and continues where it left off. session-share never writes the app's files. This needs the `claude` command (Claude Code v2.1.285 or later), signed in with a Claude subscription (Pro, Max and so on). A conversation that is running in another terminal or in the background can't be opened. If it fails, run the command it prints in a terminal to see why.
 
 ## Using a cloud drive
 

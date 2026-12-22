@@ -40,7 +40,7 @@ Windows / macOS / Linux、デュアルブートや複数の PC の間で、Claud
    - クラウドドライブを使う場合は `/session-share:setup onedrive` (`dropbox` / `gdrive` / `icloud` / `box` も可)。そのデバイスの同期フォルダを探して、中の `claude-sessions` フォルダを共有先にします。見つからないときは `/session-share:setup "D:\OneDrive\claude-sessions"` のようにパスを直接渡します。
    - gh を使わずに git を使う場合は、空の **private** リポジトリの URL を渡します: `/session-share:setup https://github.com/<you>/claude-sessions`
 2. ほかの作業フォルダは、そのディレクトリで一度 `/session-share:push` すれば、以後は自動で同期されます。
-3. 取り込んだセッションは `claude --resume` (または `/resume`) から開く。
+3. 取り込んだセッションは `claude --resume` (または `/resume`) から開く。Claude デスクトップアプリで続けるときは、設定画面の「取り込み」タブでセッションの横の「デスクトップアプリで開く」を押すか、`/session-share:open <ID>` を実行する ([デスクトップアプリで再開する](#デスクトップアプリで再開する))。
 
 | コマンド | 内容 |
 |---|---|
@@ -48,6 +48,7 @@ Windows / macOS / Linux、デュアルブートや複数の PC の間で、Claud
 | `/session-share:pull` | 他のデバイスのセッションと設定を取り込む |
 | `/session-share:push` | このデバイスのセッションと設定を送る |
 | `/session-share:list` | 共有されているセッションの一覧 |
+| `/session-share:open [ID]` | 取り込んだセッションを Claude デスクトップアプリで開く (省略時はこの作業フォルダで最後に更新したセッション) |
 | `/session-share:verify` | ファイルが最後に push したデバイスと一致しているか |
 | `/session-share:items [add\|remove] <名前>` | 共有する設定項目の追加・削除 (例: `add rules`, `add mcp`, `add file-history`) |
 | `/session-share:exclude [project\|session] [対象]` | 作業フォルダ・セッションを同期から外す (引数なしで一覧) |
@@ -59,6 +60,16 @@ Windows / macOS / Linux、デュアルブートや複数の PC の間で、Claud
 | `/session-share:slim [hooks\|images] [on\|off]` | 共有先のコピーからフックの出力・画像を削る |
 | `/session-share:prune [--older-than 日数] [--squash]` | 共有先から古いセッションを外す / 履歴を作り直す |
 | `/session-share:status` | 状態の確認 |
+
+### デスクトップアプリで再開する
+
+取り込んだセッションは、Claude デスクトップアプリの Code タブでも続けられます。次のどれかで開きます。
+
+- 設定画面 (`/session-share-settings`) の「取り込み」タブか「共有する作業フォルダ・セッション」タブで、このデバイスにあるセッションの横の「デスクトップアプリで開く」を押す。
+- `/session-share:open <ID>` を実行する (ID は `/session-share:list` で確認、先頭の数文字でも可)。ターミナルの Claude Code からでも、デスクトップアプリからでも使えます。
+- デスクトップアプリの入力欄で `/resume` と打ち、一覧から選ぶ (アプリの機能)。
+
+前の 2 つは、Claude Code の公式のコマンド `claude --desktop --resume <ID>` をそのセッションの作業フォルダで実行します。開いたセッションはアプリの左の一覧に加わり、続きから再開できます。session-share はアプリのファイルを書き換えません。使うには、`claude` コマンド (Claude Code v2.1.285 以上) が入っていて、Claude のサブスクリプション (Pro / Max など) でサインインしている必要があります。ほかのターミナルやバックグラウンドで動いているセッションは開けません。うまく開けないときは、表示されるコマンドをターミナルで実行すると理由がわかります。
 
 ## クラウドドライブを使う
 

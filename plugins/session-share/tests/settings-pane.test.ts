@@ -104,6 +104,7 @@ function stubs(
     }
     const args = e.argv.slice(e.argv.findIndex((a: string) => a.endsWith('ccshare.py')) + 1)
     if (args[0] === 'shared') return { value: { exitCode: 0, stdout: JSON.stringify(shared), stderr: '' } }
+    if (args[0] === 'open') return { value: args[1] === 's1-bbbbbbbb' ? { exitCode: 1, stdout: '', stderr: 'ccshare: デスクトップアプリで開けませんでした (終了コード 1)。\nそのセッションが、ほかのターミナルで動いていない' } : { exitCode: 0, stdout: 'デスクトップアプリで開きます\n', stderr: '' } }
     if (args[0] === 'apply') return hold ? hold.then(() => ({ value: applyResult })) : { value: applyResult }
     if (args.includes('--sections')) return { value: { exitCode: 0, stdout: JSON.stringify(SECTIONS), stderr: '' } }
     const i = args.indexOf('--project')
@@ -413,4 +414,36 @@ test('デスクトップアプリのセクションごとに並べて、セク�
     pull: [],
   })
   expect(calls.filter((c) => c.argv.includes('--sections')).length).toBeGreaterThanOrEqual(1)
+})
+
+test('取り込み済みのセッションを、デスクトップアプリで開く', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-pull' })
+  await ui.press({ key: 'fold-pull-example.com/me/demo' })
+  await tick()
+  await ui.press({ key: 'tab-pull' })
+  expect(await ui.find({ key: 'open-s2-aaaaaaaa' })).toBeDefined()
+  // まだ取り込んでいない (このデバイスに無い) セッションには出さない
+  await ui.press({ key: 'fold-pull-example.com/me/remote' })
+  await tick()
+  await ui.press({ key: 'tab-pull' })
+  expect(await ui.find({ key: 'pull-r2-eeeeeeee' })).toBeDefined()
+  expect(await ui.find({ key: 'open-r2-eeeeeeee' })).toBeUndefined()
+
+  await ui.press({ key: 'open-s2-aaaaaaaa' })
+  await tick()
+  const open = calls.find((c) => c.argv.includes('open'))
+  expect(open!.argv.slice(-2)).toEqual(['open', 's2-aaaaaaaa'])
+  expect(await ui.find({ type: 'Text', text: 'デスクトップアプリで開きました: 請求データの取り込み' })).toBeDefined()
+
+  // 開けなかったら理由を出す (共有タブのこのデバイスのセッションからも開ける)
+  await ui.press({ key: 'tab-share' })
+  await ui.press({ key: 'open-s1-bbbbbbbb' })
+  await tick()
+  expect(await ui.find({ type: 'Text', text: /デスクトップアプリで開けませんでした/ })).toBeDefined()
 })

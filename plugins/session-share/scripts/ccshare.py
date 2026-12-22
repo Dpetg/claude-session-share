@@ -2068,6 +2068,7 @@ def cmd_list(args):
         for last, sid, title in sorted(rows, reverse=True)[: args.limit]:
             print("  {}  {}  {}".format(last, sid, title))
         print("  再開: claude --resume <ID>  (この作業フォルダのディレクトリで)")
+        print("  デスクトップアプリで再開: /session-share:open <ID>  (取り込み済みのもの)")
 
 
 def dir_size(p):
@@ -2840,6 +2841,161 @@ def cmd_shared(args):
     print(json.dumps(out, ensure_ascii=False))
 
 
+# ---------------------------------------------------------------- デスクトップアプリで開く
+# 公式の `claude --desktop --resume <ID>` (Claude Code v2.1.285 以上、Claude のサブスクリプションでサインイン) を使う。
+# デスクトップアプリのデータは書き換えない。--desktop は出力がリダイレクトされていると動かないので、
+# macOS / Linux では疑似端末 (pty) を、Windows では見えないコンソールを付けて起動する。
+
+def find_local_session(target):
+    """このデバイスの ~/.claude/projects からセッションを探す: (ID, jsonl パス, cwd)。ID の先頭の数文字でもよい。"""
+    pdir = claude_dir() / "projects"
+    hits = {}
+    if pdir.is_dir() and target:
+        for d in pdir.iterdir():
+            if not d.is_dir():
+                continue
+            for f in d.glob(glob_escape(target) + "*.jsonl"):
+                prev = hits.get(f.stem)
+                if not prev or f.stat().st_mtime > prev.stat().st_mtime:
+                    hits[f.stem] = f
+    if target in hits:
+        f = hits[target]
+    elif len(hits) == 1:
+        f = next(iter(hits.values()))
+    elif not hits:
+        raise RuntimeError("セッション {} はこのデバイスにありません。先に取り込んでください (設定画面の「取り込み」か /session-share:pull)。".format(target))
+    else:
+        raise RuntimeError("{} に当てはまるセッションが複数あります: {}".format(target, ", ".join(sorted(hits)[:10])))
+    return f.stem, f, first_cwd(f)
+
+
+def claude_command():
+    """claude コマンドの場所。CCSHARE_CLAUDE で上書きできる (テスト用)。"""
+    c = os.environ.get("CCSHARE_CLAUDE")
+    if c:
+        return [c]
+    found = shutil.which("claude")
+    if found:
+        return [found]
+    home = home_dir()
+    for p in ([home / ".local" / "bin" / "claude.exe", Path(os.environ.get("APPDATA", "")) / "npm" / "claude.cmd"] if is_windows()
+              else [home / ".local" / "bin" / "claude", home / ".claude" / "local" / "claude",
+                    Path("/opt/homebrew/bin/claude"), Path("/usr/local/bin/claude")]):
+        if p.is_file():
+            return [str(p)]
+    return None
+
+
+def desktop_env():
+    # 親の Claude Code から受け継いだ印を外し、ターミナルで打ったのと同じ状態で起動する
+    env = dict(os.environ)
+    for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"):
+        env.pop(k, None)
+    return env
+
+
+def run_with_terminal(cmd, cwd, timeout):
+    """端末を付けて実行する: (終了コード, 出力)。出力は macOS / Linux でだけ読める。"""
+    if is_windows():
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+        p = subprocess.Popen(cmd, cwd=cwd, env=desktop_env(), startupinfo=si,
+                             creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10))
+        try:
+            return p.wait(timeout=timeout), ""
+        except subprocess.TimeoutExpired:
+            p.kill()
+            return None, ""
+    import pty
+    import select
+    import time
+    master, slave = pty.openpty()
+    try:
+        p = subprocess.Popen(cmd, cwd=cwd, env=desktop_env(), stdin=slave, stdout=slave, stderr=slave,
+                             close_fds=True, start_new_session=True)
+    finally:
+        os.close(slave)
+    out = b""
+    end = time.time() + timeout
+    try:
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.2)
+            if r:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    out += chunk
+                    continue
+                if p.poll() is not None:
+                    break
+            elif p.poll() is not None:
+                break
+        else:
+            p.kill()
+            p.wait()
+            return None, out.decode("utf-8", "replace")
+        return p.wait(), out.decode("utf-8", "replace")
+    finally:
+        os.close(master)
+
+
+def plain_output(t):
+    t = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)", "", t)
+    return "\n".join(l.strip() for l in t.replace("\r", "\n").splitlines() if l.strip())
+
+
+def shell_quote(s):
+    return "'" + s.replace("'", "''") + "'" if is_windows() else "'" + s.replace("'", "'\\''") + "'"
+
+
+def cmd_open(args):
+    """取り込んだセッションを Claude デスクトップアプリで開く (claude --desktop --resume <ID>)。"""
+    cfg = load_json(ccshare_dir() / "config.json", None) or {}
+    target = args.session
+    if not target:
+        # 省略時はこの作業フォルダで最後に更新したセッション
+        key, root = find_project(cfg, os.getcwd()) if cfg else (None, None)
+        local = local_sessions(root or os.getcwd())
+        if not local:
+            raise RuntimeError("この作業フォルダのセッションが見つかりません。セッション ID を指定してください (/session-share:list で確かめられます)。")
+        target = max(local.items(), key=lambda kv: kv[1][0].stat().st_mtime)[0]
+    sid, path, cwd = find_local_session(target)
+    title = quick_title(path)
+    folder = cwd if cwd and Path(cwd).is_dir() else None
+    manual = "{}claude --desktop --resume {}".format("cd {}{} ".format(shell_quote(folder), ";" if is_windows() else " &&") if folder else "", sid)
+    if args.print_command:
+        print(manual)
+        return
+    claude = claude_command()
+    if not claude:
+        raise RuntimeError("claude コマンドが見つかりません。Claude Code (コマンド版) を入れるか、"
+                           "デスクトップアプリの入力欄で /resume と打ち、一覧から「{}」を選んでください。".format(title or sid))
+    cmd = claude + ["--desktop", "--resume", sid]
+    print("デスクトップアプリで開きます: {} ({})".format(title or "(題名なし)", sid[:8]))
+    code, out = run_with_terminal(cmd, folder, args.timeout)
+    out = plain_output(out)
+    if code == 0:
+        if out:
+            print(out)
+        print("デスクトップアプリに切り替えてください。開いたセッションは左の一覧にも残ります。")
+        return
+    lines = ["デスクトップアプリで開けませんでした" + ("" if code is None else " (終了コード {})".format(code)) + "。"]
+    if code is None:
+        lines.append("{} 秒たっても終わらなかったので止めました。".format(args.timeout))
+    if out:
+        lines.append(out)
+    lines += ["次のことを確かめてください:",
+              "- Claude Code が v2.1.285 以上で、Claude のサブスクリプション (Pro / Max など) でサインインしている",
+              "- そのセッションが、ほかのターミナルやバックグラウンドで動いていない",
+              "ターミナル (PowerShell など) で次を実行すると、理由が表示されます:" if is_windows() or not out else "手で開くには、ターミナルで次を実行してください:",
+              "  " + manual,
+              "または、デスクトップアプリの入力欄で /resume と打ち、一覧から選んでも再開できます。"]
+    raise RuntimeError("\n".join(lines))
+
+
 def cmd_apply(args):
     """選んだ変更をまとめて反映する。JSON は引数か標準入力 (-) で渡す:
     {"items": {名前: 共有するか}, "projects": {キー: 除外するか}, "sessions": [{"key", "id", "excluded"}]}"""
@@ -2972,6 +3128,11 @@ def main():
     a = sp.add_parser("apply", help="選んだ変更をまとめて反映する (/session-share:choose 用)")
     a.add_argument("changes", nargs="?", help='JSON。省略か - で標準入力')
     a.set_defaults(fn=cmd_apply)
+    a = sp.add_parser("open", help="取り込んだセッションを Claude デスクトップアプリで開く (claude --desktop --resume)")
+    a.add_argument("session", nargs="?", help="セッション ID か先頭の数文字 (既定: この作業フォルダで最後に更新したセッション)")
+    a.add_argument("--print-command", action="store_true", help="開かずに、手で実行するコマンドを表示する")
+    a.add_argument("--timeout", type=int, default=90, help=argparse.SUPPRESS)
+    a.set_defaults(fn=cmd_open)
     a = sp.add_parser("auto", help="起動時 pull / 終了時 push の自動化 (このデバイス)")
     a.add_argument("state", nargs="?", choices=["on", "off"])
     a.set_defaults(fn=cmd_auto)
