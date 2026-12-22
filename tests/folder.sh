@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # クラウドドライブ (同期フォルダ) を共有先にするテスト。同期フォルダは 2 台のホームから同じディレクトリへのリンクで代用する
 set -euo pipefail
-S="$(cd "$(dirname "$0")/../plugins/session-share/scripts" && pwd)/ccshare.py"
+S="$(cd "$(dirname "$0")/../plugins/session-sync/scripts" && pwd)/ccshare.py"
 T="$(cd "$(mktemp -d)" && pwd -P)"; trap 'rm -rf "$T"' EXIT
 dev() { local n=$1; shift
   CCSHARE_HOME_OVERRIDE="$T/$n/home" CLAUDE_CONFIG_DIR="$T/$n/home/.claude" CCSHARE_DIR="$T/$n/home/.ccshare" \

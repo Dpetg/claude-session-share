@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 秘密情報の検出・メモリの共有・古い会話の整理 (prune) の通しテスト
 set -euo pipefail
-S="$(cd "$(dirname "$0")/../plugins/session-share/scripts" && pwd)/ccshare.py"
+S="$(cd "$(dirname "$0")/../plugins/session-sync/scripts" && pwd)/ccshare.py"
 T="$(cd "$(mktemp -d)" && pwd -P)"; trap 'rm -rf "$T"' EXIT
 dev() { local n=$1; shift
   CCSHARE_HOME_OVERRIDE="$T/$n/home" CLAUDE_CONFIG_DIR="$T/$n/home/.claude" CCSHARE_DIR="$T/$n/home/.ccshare" \

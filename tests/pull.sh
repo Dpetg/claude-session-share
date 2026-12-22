@@ -2,7 +2,7 @@
 # 共有先の一覧から選んで取り込む通しテスト: 取り込み先のフォルダの候補・作成、選んだ会話だけの取り込み、
 # 取り込み済みの会話の更新、従来どおりの「すべて取り込む」
 set -euo pipefail
-S="$(cd "$(dirname "$0")/../plugins/session-share/scripts" && pwd)/ccshare.py"
+S="$(cd "$(dirname "$0")/../plugins/session-sync/scripts" && pwd)/ccshare.py"
 T="$(cd "$(mktemp -d)" && pwd -P)"; trap 'rm -rf "$T"' EXIT
 dev() { local n=$1; shift
   CCSHARE_HOME_OVERRIDE="$T/$n/home" CLAUDE_CONFIG_DIR="$T/$n/home/.claude" CCSHARE_DIR="$T/$n/home/.ccshare" \

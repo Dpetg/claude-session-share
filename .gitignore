@@ -2,4 +2,5 @@ __pycache__/
 *.pyc
 .DS_Store
 .claude-plugin/types/
+plugins/session-sync/tsconfig.json
 plugins/session-share/tsconfig.json

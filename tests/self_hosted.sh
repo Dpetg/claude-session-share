@@ -3,7 +3,7 @@
 set -euo pipefail
 unset GIT_SSL_CAINFO  # 環境変数の CA 指定は --ca-cert (http.sslCAInfo) より優先されるため外す
 HERE="$(cd "$(dirname "$0")" && pwd)"
-S="$HERE/../plugins/session-share/scripts/ccshare.py"
+S="$HERE/../plugins/session-sync/scripts/ccshare.py"
 T="$(cd "$(mktemp -d)" && pwd -P)"
 PIDS=()
 cleanup() { for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done; rm -rf "$T"; }

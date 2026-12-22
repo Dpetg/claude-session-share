@@ -4,7 +4,7 @@ claude --desktop は出力がリダイレクトされていると動かないの
 (Windows は見えないコンソール、macOS / Linux は疑似端末)。偽の claude で、端末が付いているか・作業フォルダ・
 親の Claude Code の印が外れているかを確かめる。"""
 import os, sys, pathlib, tempfile, json
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "plugins/session-share/scripts"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "plugins/session-sync/scripts"))
 import ccshare
 
 d = pathlib.Path(tempfile.mkdtemp())
