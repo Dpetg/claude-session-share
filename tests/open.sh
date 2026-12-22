@@ -2,7 +2,7 @@
 # 取り込んだセッションをデスクトップアプリで開く (ccshare open → claude --desktop --resume) のテスト。
 # 本物の claude の代わりに、端末が付いているか・引数・作業フォルダを記録する偽物を使う
 set -euo pipefail
-S="$(cd "$(dirname "$0")/../plugins/session-share/scripts" && pwd)/ccshare.py"
+S="$(cd "$(dirname "$0")/../plugins/session-sync/scripts" && pwd)/ccshare.py"
 T="$(cd "$(mktemp -d)" && pwd -P)"; trap 'rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
 enc() { python3 -c "import re,sys;print(re.sub(r'[^A-Za-z0-9]','-',sys.argv[1]))" "$1"; }

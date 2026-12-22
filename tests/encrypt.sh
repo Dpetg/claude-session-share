@@ -3,7 +3,7 @@
 # 古い版のデバイス・平文の履歴の作り直し・暗号化をやめる・クラウドドライブ (フォルダ) の共有先
 # 必要: python3 -m pip install cryptography
 set -euo pipefail
-S="$(cd "$(dirname "$0")/../plugins/session-share/scripts" && pwd)/ccshare.py"
+S="$(cd "$(dirname "$0")/../plugins/session-sync/scripts" && pwd)/ccshare.py"
 T="$(cd "$(mktemp -d)" && pwd -P)"; trap 'rm -rf "$T"' EXIT
 dev() { local n=$1; shift
   CCSHARE_HOME_OVERRIDE="$T/$n/home" CLAUDE_CONFIG_DIR="$T/$n/home/.claude" CCSHARE_DIR="$T/$n/home/.ccshare" \
@@ -125,7 +125,7 @@ test -f "$DB/a3.jsonl" || fail "A の会話が B に来ない (取り込み直�
 
 echo "== 古い版のデバイスは共有先に平文を書き込めない"
 OLD="$T/old/ccshare.py"; mkdir -p "$T/old"
-git -C "$(dirname "$S")" show ea7e782:./ccshare.py > "$OLD" 2>/dev/null || git -C "$(dirname "$S")" show origin/main:./ccshare.py > "$OLD"
+git -C "$(dirname "$S")" show ea7e782:plugins/session-share/scripts/ccshare.py > "$OLD"
 grep -q "def store_encryption" "$OLD" && fail "(前提) 古い版を取り出せていない"
 conv C "$PC" c1 "from old device confidential-golf"
 dev C python3 "$OLD" init --remote "$T/remote.git" --device devC >/dev/null 2>&1 || true

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # setup (引数なし: gh で private リポジトリを用意) の通しテスト。gh は偽物、GitHub はローカルの bare リポジトリで代用する
 set -euo pipefail
-S="$(cd "$(dirname "$0")/../plugins/session-share/scripts" && pwd)/ccshare.py"
+S="$(cd "$(dirname "$0")/../plugins/session-sync/scripts" && pwd)/ccshare.py"
 T="$(cd "$(mktemp -d)" && pwd -P)"; trap 'rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
 mkdir -p "$T/gh/me" "$T/bin"

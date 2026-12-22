@@ -1,0 +1,10 @@
+{
+  "name": "session-sync",
+  "version": "0.18.0",
+  "description": "Claude Code の会話履歴と設定を Windows / macOS / Linux・複数デバイス間で共有し、続きから再開できるようにする",
+  "author": {"name": "Dpetg"},
+  "homepage": "https://github.com/Dpetg/claude-session-sync",
+  "repository": "https://github.com/Dpetg/claude-session-sync",
+  "license": "MIT",
+  "keywords": ["session", "sync", "resume", "cross-platform", "git"]
+}

@@ -1,5 +1,5 @@
 {
-  "name": "claude-session-share",
+  "name": "claude-session-sync",
   "owner": {
     "name": "Dpetg"
   },
@@ -8,9 +8,14 @@
   },
   "plugins": [
     {
+      "name": "session-sync",
+      "source": "./plugins/session-sync",
+      "description": "Claude Code の会話履歴と設定をデバイス・OS 間で共有して再開する"
+    },
+    {
       "name": "session-share",
       "source": "./plugins/session-share",
-      "description": "Claude Code の会話履歴と設定をデバイス・OS 間で共有して再開する"
+      "description": "旧名。session-sync に名前が変わりました。入っている場合は更新すると session-sync に切り替わります (新しく入れるときは session-sync を選んでください)"
     }
   ]
 }

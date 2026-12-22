@@ -1,6 +1,6 @@
 """Windows <-> Linux/Mac のパス変換テスト: python3 tests/test_paths.py"""
 import sys, pathlib
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "plugins/session-share/scripts"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "plugins/session-sync/scripts"))
 import os, tempfile
 import ccshare
 from ccshare import PathMapper, encode_project_dir, normalize_remote, SecretFilter, conflict_base, cloud_drives, write_text, home_relative

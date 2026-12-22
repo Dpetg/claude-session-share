@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 設定画面で、このデバイスにあってまだ共有していないプロジェクト・会話を選んで共有する通しテスト
 set -euo pipefail
-S="$(cd "$(dirname "$0")/../plugins/session-share/scripts" && pwd)/ccshare.py"
+S="$(cd "$(dirname "$0")/../plugins/session-sync/scripts" && pwd)/ccshare.py"
 T="$(cd "$(mktemp -d)" && pwd -P)"; trap 'rm -rf "$T"' EXIT
 dev() { CCSHARE_HOME_OVERRIDE="$T/A/home" CLAUDE_CONFIG_DIR="$T/A/home/.claude" CCSHARE_DIR="$T/A/home/.ccshare" \
   GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t "$@"; }
