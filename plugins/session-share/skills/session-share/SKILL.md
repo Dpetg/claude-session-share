@@ -25,6 +25,7 @@ description: Claude Code のセッション履歴と設定を Windows / macOS / 
 | `/session-share:secrets` | 秘密情報の扱い (伏せ字 / 警告のみ / 送らない) |
 | `/session-share:slim` | 共有先のコピーからフックの出力・画像を削る設定 |
 | `/session-share:prune` | 共有先から古いセッションを外して容量を減らす |
+| `/session-share:encrypt` | 共有先のデータの暗号化 (`on` / `off` / 鍵の確認・取り込み)。鍵の文字列はチャットに出さず、設定画面の「暗号化」タブかユーザー自身のターミナルで扱う |
 | `/session-share:status` | 状態の確認 |
 
 スクリプトを直接実行する場合は `bash "${CLAUDE_PLUGIN_ROOT}/scripts/run.sh" <サブコマンド>`。

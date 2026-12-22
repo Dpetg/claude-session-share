@@ -83,6 +83,12 @@ const UP_TO_DATE: Run = { exitCode: 0, stdout: JSON.stringify({ current: '0.16.0
 let updateCheck: Run = UP_TO_DATE
 let updateApply: Run = { exitCode: 0, stdout: '{}', stderr: '' }
 
+// ccshare encrypt ... の答え (テストごとに差し替える)。choicesError があれば choices は失敗する (鍵がないとき)
+const ENC_OFF = { on: false, key_id: null, has_key: false, key_matches: null, library: true, setup: true, backend: 'git' }
+let encStatus: Record<string, unknown> = ENC_OFF
+let encReplies: Record<string, Run> = {}
+let choicesError: string | null = null
+
 // pythons: 呼び方 ('python3' / 'python' / 'py -3') ごとの、確認用コードへの答え。無いものは「見つからない」
 function stubs(
   on: any,
@@ -109,6 +115,11 @@ function stubs(
     }
     const args = e.argv.slice(e.argv.findIndex((a: string) => a.endsWith('ccshare.py')) + 1)
     if (args[0] === 'update') return { value: args.includes('--check') ? updateCheck : updateApply }
+    if (args[0] === 'encrypt') {
+      if (args[1] === 'status') return { value: { exitCode: 0, stdout: JSON.stringify(encStatus), stderr: '' } }
+      return { value: encReplies[args[1]] || { exitCode: 0, stdout: '', stderr: '' } }
+    }
+    if (args[0] === 'choices' && choicesError) return { value: { exitCode: 1, stdout: '', stderr: choicesError } }
     if (args[0] === 'shared') return { value: { exitCode: 0, stdout: JSON.stringify(shared), stderr: '' } }
     if (args[0] === 'open') return { value: args[1] === 's1-bbbbbbbb' ? { exitCode: 1, stdout: '', stderr: 'ccshare: デスクトップアプリで開けませんでした (終了コード 1)。\nそのセッションが、ほかのターミナルで動いていない' } : { exitCode: 0, stdout: 'デスクトップアプリで開きます\n', stderr: '' } }
     if (args[0] === 'apply') return hold ? hold.then(() => ({ value: applyResult })) : { value: applyResult }
@@ -550,4 +561,70 @@ test('最新なら版を出し、ボタンで確かめ直せる', async ($, on) 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: 'session-share v0.16.0 (最新)' })).toBeDefined()
   expect(await ui.find({ key: 'check-update' })).toBeDefined()
+})
+
+test('暗号化をオンにして、ほかのデバイスに渡す鍵を表示する', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  encStatus = ENC_OFF
+  encReplies = {
+    on: { exitCode: 0, stdout: '共有先を暗号化しました (ファイル 12 個, 鍵の指紋 0123abcd)。\n注意: git の過去の履歴には、暗号化する前の平文が残っています。', stderr: '' },
+    key: { exitCode: 0, stdout: 'ccsk1-aaaaa-bbbbb-ccccc\n', stderr: '' },
+  }
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-encrypt' })
+  expect(await ui.find({ type: 'Text', text: '共有先の暗号化: オフ' })).toBeDefined()
+  // 1 回目は確認を出すだけで、まだ暗号化しない
+  await ui.press({ key: 'enc-on' })
+  expect(await ui.find({ type: 'Text', text: /鍵をなくすと、共有先のデータはだれにも/ })).toBeDefined()
+  expect(calls.some((c) => c.argv.includes('encrypt') && c.argv.includes('on'))).toBe(false)
+  encStatus = { ...ENC_OFF, on: true, key_id: '0123abcd', has_key: true, key_matches: true, my_key_id: '0123abcd' }
+  await ui.press({ key: 'enc-on-yes' })
+  await tick()
+  expect(calls.find((c) => c.argv.includes('encrypt') && c.argv.includes('on'))!.argv.slice(-2)).toEqual(['encrypt', 'on'])
+  expect(await ui.find({ type: 'Text', text: '共有先を暗号化しました (ファイル 12 個, 鍵の指紋 0123abcd)。' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /このデバイスに鍵があります/ })).toBeDefined()
+  await ui.press({ key: 'enc-show' })
+  await tick()
+  expect(calls.find((c) => c.argv.includes('key'))!.argv.slice(-3)).toEqual(['encrypt', 'key', '--show'])
+  expect(await ui.find({ type: 'Text', text: 'ccsk1-aaaaa-bbbbb-ccccc' })).toBeDefined()
+  await ui.press({ key: 'enc-hide' })
+  expect(await ui.find({ type: 'Text', text: 'ccsk1-aaaaa-bbbbb-ccccc' })).toBeUndefined()
+  // 元に戻せない履歴の作り直しも、確認してから
+  await ui.press({ key: 'enc-squash' })
+  expect(calls.some((c) => c.argv.includes('--squash'))).toBe(false)
+  await ui.press({ key: 'enc-cancel' })
+  expect(await ui.find({ key: 'enc-squash-yes' })).toBeUndefined()
+  encStatus = ENC_OFF
+  encReplies = {}
+})
+
+test('暗号化した共有先で鍵がなければ、暗号化のタブで鍵を取り込める', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  encStatus = { ...ENC_OFF, on: true, key_id: '0123abcd', has_key: false }
+  choicesError = 'ccshare: 共有先は暗号化されていますが、このデバイスに鍵がありません。\n暗号化をオンにしたデバイスで鍵を確かめ (/session-share:encrypt key)、このデバイスで取り込んでください (/session-share:encrypt import)。'
+  encReplies = { import: { exitCode: 0, stdout: '鍵を保存しました (指紋 0123abcd): /home/me/.ccshare/encryption-key.txt\n共有先を復号できました。', stderr: '' } }
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /このデバイスに鍵がありません/ })).toBeDefined()
+  await ui.input({ key: 'enc-key', text: 'ccsk1-aaaaa-bbbbb-ccccc', kind: 'change' })
+  choicesError = null
+  encStatus = { ...ENC_OFF, on: true, key_id: '0123abcd', has_key: true, key_matches: true }
+  await ui.press({ key: 'enc-import' })
+  await tick()
+  const imp = calls.find((c) => c.argv.includes('import'))!
+  expect(imp.argv.slice(-4)).toEqual(['encrypt', 'import', '--file', '-'])
+  expect(imp.stdin).toBe('ccsk1-aaaaa-bbbbb-ccccc') // 鍵はコマンドの引数ではなく標準入力で渡す
+  expect(await ui.find({ type: 'Text', text: /鍵を保存しました/ })).toBeDefined()
+  expect(await ui.find({ key: 'enc-show' })).toBeDefined()
+  await ui.press({ key: 'tab-items' })
+  expect(await ui.find({ key: 'item-plans' })).toBeDefined() // 取り込んだあとは、ほかのタブも読める
+  encStatus = ENC_OFF
+  encReplies = {}
 })
