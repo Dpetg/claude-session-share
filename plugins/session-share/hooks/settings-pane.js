@@ -20,35 +20,45 @@ let python = null // 動いた Python の呼び方
 
 // ---------------------------------------------------------------- ccshare.py の呼び出し
 
+// Windows では python3 / python が Microsoft Store への案内 (App Execution Alias) のことがあり、
+// 実行すると「Python」などの短い文字だけを返して失敗する。そこで、先に小さなコードを実行して
+// 本物の Python 3.8 以上だと確かめられたものだけを使う。
 const PYTHONS = [['python3'], ['python'], ['py', '-3']]
+const PROBE = 'import sys; print("ccshare-python", sys.version_info >= (3, 8))'
+
+function clean(t) {
+  return String(t || '').replace(/\0/g, '').trim()
+}
+
+async function findPython($, env) {
+  const tried = []
+  for (const py of PYTHONS) {
+    let r
+    try {
+      r = await $.process.run([...py, '-c', PROBE], { env, timeoutMs: 30000 })
+    } catch (err) {
+      tried.push(py.join(' ') + ': ' + clean(err && err.message ? err.message : err).slice(0, 80))
+      continue
+    }
+    const out = clean(r.stdout)
+    if (r.exitCode === 0 && out.includes('ccshare-python True')) return py
+    if (r.exitCode === 0 && out.includes('ccshare-python False')) tried.push(py.join(' ') + ': 3.8 より古い')
+    else tried.push(py.join(' ') + ': ' + (clean(r.stderr) || out || '終了コード ' + r.exitCode).split('\n')[0].slice(0, 80))
+  }
+  throw new Error('Python 3.8 以上が見つかりません。インストールしてから開き直してください。(試したもの: ' + tried.join(' / ') + ')')
+}
 
 async function ccshare($, args, stdin) {
   const script = $.plugin.root + '/scripts/ccshare.py'
-  const init = { env: { PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }, timeoutMs: 180000 }
+  const env = { PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
+  if (!python) python = await findPython($, env)
+  const init = { env, timeoutMs: 180000 }
   if (stdin !== undefined) init.stdin = stdin
-  const tries = python ? [python] : PYTHONS
-  let why = ''
-  for (const py of tries) {
-    let r
-    try {
-      r = await $.process.run([...py, script, ...args], init)
-    } catch (err) {
-      why = String(err && err.message ? err.message : err)
-      continue
-    }
-    // Windows の python3 は Microsoft Store への案内だけを出して 9009 で終わることがある
-    if (r.exitCode === 9009 || (r.exitCode !== 0 && /was not found|not recognized|No such file/i.test(r.stderr))) {
-      why = r.stderr.trim()
-      continue
-    }
-    python = py
-    return r
-  }
-  throw new Error('Python 3.8 以上が見つかりません。' + (why ? ' (' + why.slice(0, 200) + ')' : ''))
+  return await $.process.run([...python, script, ...args], init)
 }
 
 function errorText(r) {
-  const t = (r.stderr || r.stdout || '').trim()
+  const t = clean(r.stderr) || clean(r.stdout)
   return t.replace(/^ccshare: /, '') || '終了コード ' + r.exitCode
 }
 
