@@ -78,7 +78,10 @@ function stubs(
   on('session.id', () => ({ value: 'sess-1' }))
   on('session.start', () => ({ cwd: '/w/demo' }))
   on('command.register', () => ({ value: undefined }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.open', ($: any, e: any) => {
+    calls.push({ argv: ['ui.open', e.id] })
+    return { value: { isPlaced: true } }
+  })
   on('process.run', async ($: any, e: any) => {
     calls.push({ argv: e.argv, stdin: e.init?.stdin })
     const c = e.argv.indexOf('-c')
@@ -239,20 +242,20 @@ test('プロジェクトごと共有にすると、その会話はすべてチ�
   expect(await ui.find({ type: 'Text', text: '未保存の変更 1 件' })).toBeDefined()
 })
 
-const BESIDE = {
+const BAND = {
   plugin: 'session-share',
-  component: 'BesidePrompt',
+  component: 'AbovePrompt',
   viewport: { columns: 120, rows: 40 },
-  props: { maxColumns: 40, floatRows: 0, floatColumns: 0, isWorking: false, view: {} },
+  props: { hasSurvey: false, isCollapsed: false, isFocused: false, isWorking: false, maxRows: 10, bodyColumns: 110, scroll: { offset: 0, bodyRows: 10 }, view: {} },
 } as const
 
-test('入力欄の右に、この会話を共有しているかを出す', async ($, on) => {
+test('入力欄の上の帯に、この会話を共有しているかを出す', async ($, on) => {
   const calls: { argv: readonly string[]; stdin?: string }[] = []
   stubs(on, calls)
   await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
   await tick()
-  const ui = await $.ui.mount({ ...BESIDE, surface: 'desktop' })
-  expect(await ui.find({ type: 'Text', text: '● 共有済み' })).toBeDefined()
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: '● この会話は共有済み' })).toBeDefined()
   const run = calls.find((c) => c.argv.includes('shared'))
   expect(run?.argv.slice(-4)).toEqual(['--session', 'sess-1', '--project', '/w/demo'])
 })
@@ -262,8 +265,8 @@ test('共有していない会話には「共有なし」を出す', async ($, o
   stubs(on, calls, undefined, undefined, { setup: true, mode: 'none', on: false, stored: false })
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/w/local' })
   await tick()
-  const ui = await $.ui.mount({ ...BESIDE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: '○ 共有なし' })).toBeDefined()
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: '○ この会話は共有なし' })).toBeDefined()
 })
 
 test('保存している間はインジケーターを出す', async ($, on) => {
@@ -332,4 +335,28 @@ test('取り込みで「新しい会話もすべて」にすると、すべて�
   expect(JSON.parse(apply!.stdin!).pull).toEqual([
     { key: 'example.com/me/remote', sessions: [], all: true, root: '/Users/me/Git/remote' },
   ])
+})
+
+test('帯のボタンで、コマンドを打たずに設定画面を開ける', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await tick()
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.press({ key: 'open-settings' })
+  await tick()
+  expect(calls.some((c) => c.argv[0] === 'ui.open' && c.argv[1] === 'session-share-settings')).toBe(true)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ key: 'item-plans' })).toBeDefined()
+})
+
+test('右クリックのメニューからも設定画面を開ける', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  const menu = await $.ui.mount({ plugin: 'session-share', component: 'ContextMenu', surface: 'desktop', viewport: { columns: 120, rows: 40 }, props: {} })
+  expect(await menu.find({ key: 'open-settings', text: /session-share の設定を開く/ })).toBeDefined()
+  await menu.press({ key: 'open-settings' })
+  await tick()
+  expect(calls.some((c) => c.argv[0] === 'ui.open')).toBe(true)
 })
