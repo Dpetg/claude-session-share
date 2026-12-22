@@ -15,7 +15,9 @@ description: Claude Code の会話履歴と設定を Windows / macOS / Linux や
 | `/session-share:push` | このデバイスの会話と設定を送る |
 | `/session-share:list` | 共有されている会話の一覧 |
 | `/session-share:verify` | ファイルが他のデバイスと一致しているか |
-| `/session-share:items` | 共有する設定項目の追加・削除 (例: `add rules`) |
+| `/session-share:items` | 共有する設定項目の追加・削除 (例: `add rules`, `add mcp`, `add file-history`) |
+| `/session-share:exclude` | プロジェクト・会話を同期から外す (`project` / `session [ID]`) |
+| `/session-share:include` | 除外を取り消す |
 | `/session-share:auto on` | 起動時 pull / 終了時 push を自動化 |
 | `/session-share:secrets` | 秘密情報の扱い (伏せ字 / 警告のみ / 送らない) |
 | `/session-share:slim` | 共有先のコピーからフックの出力・画像を削る設定 |
@@ -32,5 +34,7 @@ description: Claude Code の会話履歴と設定を Windows / macOS / Linux や
 - OS ごとに変えたい設定は、共有先の `config/settings.windows.json` / `settings.mac.json` / `settings.linux.json` に書くとその OS でだけ上書きされる。
 - Claude Code がプロジェクトごとに書き溜める自動メモリ (`~/.claude/projects/<プロジェクト>/memory/`) も共有する。両方で書き換わった場合は、相手側の版を `*.from-other-device.md` として隣に置く。
 - 送る前に API キー・トークン・秘密鍵などを検出し、既定では `[REDACTED:種類]` に置き換える (手元は書き換えない)。
-- 認証情報 (`.credentials.json`)、`~/.claude.json`、`settings.local.json` は共有しない。
+- プランモードのプランは会話と一緒に共有する (既定オン)。`items add file-history` で編集前のスナップショット (別デバイスでもチェックポイントを戻せる)、`items add mcp` で `~/.claude.json` の MCP サーバ (user / local スコープ) も共有する。MCP の env・headers の値など秘密は送らず、取り込み先の手元の値を使う。手元に無ければそのサーバは追加せず、要る値を知らせる。
+- `exclude project` / `exclude session [ID]` で同期から外す。全デバイスに効き、共有先からは消すが手元は消さない。
+- 認証情報 (`.credentials.json`)、`~/.claude.json` のアカウント情報、`settings.local.json` は共有しない。
 - ファイル確認では `.gitignore` 対象、`.env*`, `*.local.*`, `.venv/`, `node_modules/` などの環境固有ファイルを除外し、改行コードの差は無視する。プロジェクト直下の `.ccshareignore` で除外を追加できる。

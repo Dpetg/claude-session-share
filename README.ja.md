@@ -14,6 +14,8 @@ Windows / macOS / Linux、デュアルブートや複数の PC の間で、Claud
 - Claude Code がプロジェクトごとに書き溜める自動メモリ (`~/.claude/projects/<プロジェクト>/memory/`) も共有
 - 送る前に API キー・トークン・秘密鍵を検出し、`[REDACTED:種類]` に置き換える (手元は書き換えない)
 - `/session-share:prune` で共有先から古い会話を外し、git の履歴を作り直して容量を減らせる
+- `/session-share:exclude` でプロジェクト単位・会話単位で同期から外せる
+- プランモードのプランも会話と一緒に共有。編集前のスナップショット (file-history) と MCP サーバの設定 (秘密の値は除く) も選んで共有できる
 
 プロジェクトのファイル自体は Git で共有する前提です。このプラグインが共有するのは Claude Code 側のデータだけです。
 
@@ -47,7 +49,9 @@ Windows / macOS / Linux、デュアルブートや複数の PC の間で、Claud
 | `/session-share:push` | このデバイスの会話と設定を送る |
 | `/session-share:list` | 共有されている会話の一覧 |
 | `/session-share:verify` | ファイルが最後に push したデバイスと一致しているか |
-| `/session-share:items [add\|remove] <名前>` | 共有する設定項目の追加・削除 (例: `add rules`) |
+| `/session-share:items [add\|remove] <名前>` | 共有する設定項目の追加・削除 (例: `add rules`, `add mcp`, `add file-history`) |
+| `/session-share:exclude [project\|session] [対象]` | プロジェクト・会話を同期から外す (引数なしで一覧) |
+| `/session-share:include project\|session [対象]` | 除外を取り消す |
 | `/session-share:auto [on\|off]` | 起動時 pull / 終了時 push の自動化 (デバイスごと) |
 | `/session-share:secrets [mask\|warn\|block]` | 会話に含まれる秘密情報の扱い |
 | `/session-share:slim [hooks\|images] [on\|off]` | 共有先のコピーからフックの出力・画像を削る |
@@ -88,11 +92,29 @@ git init --bare /srv/git/claude-sessions.git
 |---|---|
 | 会話履歴 (`~/.claude/projects/` のうち、リンクしたプロジェクトのもの) | 認証情報 (`.credentials.json`) |
 | プロジェクトごとの自動メモリ (`~/.claude/projects/<プロジェクト>/memory/`) | |
-| `settings.json`, `CLAUDE.md`, `keybindings.json` | `~/.claude.json` (アカウント情報など) |
+| `settings.json`, `CLAUDE.md`, `keybindings.json` | `~/.claude.json` のアカウント情報など (MCP サーバ以外) |
 | `agents/`, `commands/`, `skills/`, `output-styles/`, `hooks/` | `settings.local.json` |
 | `rules/` など (`items add` で追加したもの) | シェルのスナップショットや一時ファイル |
+| プランモードのプラン (`~/.claude/plans/`。共有している会話のものだけ) | `exclude` で除外したプロジェクト・会話 |
+| 編集前のスナップショット (`~/.claude/file-history/`。`items add file-history` で有効) | 秘密情報を含むスナップショット |
+| MCP サーバの設定 (`~/.claude.json`。`items add mcp` で有効、秘密の値は除く) | MCP の環境変数・ヘッダの値 |
 
 OS ごとに変えたい設定 (statusLine のコマンドなど) は、共有先リポジトリの `config/settings.windows.json` / `settings.mac.json` / `settings.linux.json` に書くと、その OS でだけ上書きされます。
+
+## 同期から外す
+
+- `/session-share:exclude project` で今のプロジェクトを、`/session-share:exclude session` で今の会話 (このプロジェクトで最後に更新した会話) を同期から外します。別の会話は `/session-share:exclude session <ID>` (ID は `/session-share:list` で確認、先頭の数文字でも可)。
+- 除外は共有先に保存され、全デバイスに効きます。除外したものは共有先から削除しますが、各デバイスの手元の会話やメモリはそのまま残ります。
+- `/session-share:exclude` だけで一覧、`/session-share:include project` / `/session-share:include session <ID>` で同期に戻します。
+
+## プラン・スナップショット・MCP 設定
+
+- **プラン** (既定オン): プランモードで作ったプラン (`~/.claude/plans/<名前>.md`、設定 `plansDirectory` があればそこ) を、それを使った会話と一緒に送ります。除外した会話のプランは送りません。
+- **スナップショット** (`/session-share:items add file-history`): Claude が編集する前のファイルの控え (`~/.claude/file-history/<会話ID>/`) も送り、別のデバイスで再開した会話でもチェックポイント (`/rewind`) でファイルを戻せるようにします。秘密情報を含むスナップショットは、伏せ字にすると戻したときにファイルが壊れるので送りません。
+- **MCP サーバ** (`/session-share:items add mcp`): `~/.claude.json` にある全プロジェクト共通 (user スコープ) と、プロジェクトごと (local スコープ) の MCP サーバを共有します。チームで使う `.mcp.json` (project スコープ) はリポジトリで共有されるので対象外です。
+  - `env` と `headers` の値、名前が秘密らしい項目 (token, secret, password, api_key など) は `[REDACTED:名前]` にして送ります。`${API_KEY}` のような環境変数の参照はそのまま送ります。
+  - 取り込むとき、伏せた値は手元の同じサーバの値を使います。手元に無ければそのサーバは追加せず、どの値が要るかを表示します。`claude mcp add` で値を入れて追加すれば、以後はそのまま同期されます。各デバイスで環境変数に入れて `${VAR}` で参照するのがおすすめです。
+  - サーバごとに同期します。片方で削除したサーバはもう片方からも消え、両方で変えたサーバは手元を残します。`~/.claude.json` を書き換える前に `~/.ccshare/backup-claude-json/` に控えを取ります。反映は Claude Code の次回起動からです。
 
 ## 秘密情報
 
@@ -135,6 +157,7 @@ bash tests/features.sh        # 秘密情報の伏せ字、メモリの共有、
 bash tests/folder.sh          # クラウドドライブ (同期フォルダ) の共有・競合コピー・引っ越し
 bash tests/setup.sh           # 引数なしの setup (gh でリポジトリを用意)
 bash tests/large.sh           # 大きな会話の分割と、push を拒否されたときの立ち直り
+bash tests/linked.sh          # 同期の除外、プラン・スナップショット・MCP 設定の共有
 ```
 
 ## ライセンス
