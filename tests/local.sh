@@ -49,6 +49,12 @@ dev python3 "$S" choices --project example.com/me/app | json '
 on = {r["id"]: r["on"] for r in s["sessions"]}
 assert on == {"a1": False, "a2": True, "a3": False}, on' "一部だけ共有の会話の表示"
 
+# 会話ごとの共有の印 (設定画面が入力欄の右に出す)
+(cd "$PA" && dev python3 "$S" shared --session a2) | json 'assert s["on"] and s["stored"] and s["mode"] == "some", s' "共有した会話の印"
+(cd "$PA" && dev python3 "$S" shared --session a1) | json 'assert not s["on"] and not s["stored"], s' "共有していない会話の印"
+(cd "$PN" && dev python3 "$S" shared --session n1) | json 'assert s["mode"] == "none" and not s["on"], s' "未共有のプロジェクトの印"
+CCSHARE_DIR="$T/none" python3 "$S" shared | json 'assert s == {"setup": False}, s' "未設定のときの印"
+
 # もう 1 つ足す / 1 つ外す
 dev python3 "$S" apply '{"sessions": [{"key": "example.com/me/app", "id": "a1", "share": true}, {"key": "example.com/me/app", "id": "a2", "share": false}]}' >/dev/null
 test -f "$P/a1.jsonl" && test ! -e "$P/a2.jsonl" || fail "会話の追加と取り消し"

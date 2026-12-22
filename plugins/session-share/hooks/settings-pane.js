@@ -17,6 +17,8 @@ let sessions = {} // キー -> { total, sessions: [...] } / 'loading' / { error 
 let filter = ''
 let page = 0
 let python = null // 動いた Python の呼び方
+let sessionCwd = null // この会話のフォルダ
+let badge = null // この会話を共有しているか (ccshare shared の結果)。入力欄の右に印を出す
 
 // ---------------------------------------------------------------- ccshare.py の呼び出し
 
@@ -81,6 +83,19 @@ async function load($) {
   $.ui.invalidate('ui.render')
 }
 
+async function refreshBadge($) {
+  try {
+    const sid = await $.session.id()
+    const args = ['shared', '--session', sid]
+    if (sessionCwd) args.push('--project', sessionCwd)
+    const r = await ccshare($, args, undefined, 30000)
+    badge = r.exitCode === 0 ? JSON.parse(r.stdout) : null
+  } catch (err) {
+    badge = null
+  }
+  $.ui.invalidate('ui.render')
+}
+
 async function loadSessions($, key) {
   sessions[key] = 'loading'
   $.ui.invalidate('ui.render')
@@ -97,7 +112,7 @@ async function loadSessions($, key) {
 async function save($) {
   if (busy || changeCount() === 0) return
   busy = true
-  status = { kind: 'info', lines: ['保存しています…'] }
+  status = null
   $.ui.invalidate('ui.render')
   const sessionChanges = Object.entries(pending.sessions).map(([k, v]) => {
     const [key, id] = k.split('\n')
@@ -117,6 +132,7 @@ async function save($) {
     pending = { items: {}, projects: {}, sessions: {} }
     status = { kind: 'ok', lines: ['保存しました。全デバイスに反映されます。', ...r.stdout.trim().split('\n').filter(Boolean)] }
     busy = false
+    void refreshBadge($)
     await load($)
     return
   } catch (err) {
@@ -183,7 +199,20 @@ export function register(on) {
       name: 'session-share-settings',
       description: 'session-share: 共有する項目・プロジェクト・会話を一覧で選ぶ設定画面を開く',
     })
-    return next(e)
+    const r = await next(e)
+    sessionCwd = (r && r.cwd) || e.cwd || null
+    void refreshBadge($)
+    return r
+  })
+
+  // 入力欄の右に、この会話を共有しているかを出す (Claude Code の中の印。アプリ左側の一覧には出せない)
+  on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
+    if (!badge || !badge.setup || e.props.maxColumns < 12) return next(e)
+    const { Text } = $.ui.resolve(e)
+    if (badge.on) {
+      return Text({ color: 'success', children: [badge.stored ? '● 共有済み' : '● 共有予定'] })
+    }
+    return Text({ dimColor: true, children: ['○ 共有なし'] })
   })
 
   on('command.run', { command: 'session-share-settings' }, async ($) => {
@@ -195,7 +224,7 @@ export function register(on) {
 
   on('ui.render', { component: 'Pane' }, async ($, e, next) => {
     if (e.requestId !== PANE) return next(e)
-    const { Box, Text, Button, Input, Select } = $.ui.resolve(e)
+    const { Box, Text, Button, Input, Select, Progress } = $.ui.resolve(e)
     const redraw = () => $.ui.invalidate('ui.render')
     const term = e.surface === 'terminal'
     const mark = (yes) => (term ? (yes ? '[x] ' : '[ ] ') : yes ? '☑ ' : '☐ ')
@@ -221,8 +250,9 @@ export function register(on) {
       rows.push(Text({ dimColor: true, children: ['Ctrl+X → Tab でこの画面を操作 (Tab で移動、Enter で切り替え、Esc で入力欄に戻る)'] }))
     }
 
+    if (data && loading && !busy) rows.push(Progress({ label: '読み込み直しています…' }))
     if (!data) {
-      rows.push(Text({ dimColor: true, children: [loading ? '読み込み中…' : '共有の状態を読み込めませんでした。'] }))
+      rows.push(loading ? Progress({ label: '共有の状態を読み込んでいます…' }) : Text({ dimColor: true, children: ['共有の状態を読み込めませんでした。'] }))
     } else if (tab === 'items') {
       rows.push(Text({ dimColor: true, children: ['全デバイスで共通です。オフにした項目は共有先から削除します (手元のファイルは消えません)。'] }))
       for (const it of data.items) {
@@ -304,7 +334,7 @@ export function register(on) {
         const list = sessions[sessionKey]
         if (list === undefined) void loadSessions($, sessionKey)
         if (list === undefined || list === 'loading') {
-          rows.push(Text({ dimColor: true, children: ['会話を読み込み中…'] }))
+          rows.push(Progress({ label: '会話を読み込んでいます…' }))
         } else if (list.error) {
           rows.push(Text({ color: 'error', children: ['会話を読み込めませんでした: ' + list.error] }))
         } else {
@@ -370,7 +400,9 @@ export function register(on) {
           children: [tabButton('items', '共有する項目', '1'), tabButton('projects', 'プロジェクト', '2'), tabButton('sessions', '会話', '3')],
         }),
         Box({ flexDirection: 'column', children: rows }),
-        ...(status
+        ...(busy
+          ? [Progress({ label: '保存しています… (新しく共有したものは、このデバイスから送っています)' })]
+          : status
           ? [Box({
               flexDirection: 'column',
               children: status.lines.map((l, i) => {
@@ -384,7 +416,7 @@ export function register(on) {
           flexDirection: 'row',
           columnGap: 2,
           children: [
-            Button({ key: 'save', label: busy ? '保存中…' : '保存', hotkey: 's', variant: 'primary', onPress: () => save($) }),
+            Button({ key: 'save', label: busy ? '保存中…' : '保存', hotkey: 's', variant: 'primary', onPress: () => { void save($) } }),
             Button({
               key: 'reset',
               label: '取り消し',

@@ -58,11 +58,14 @@ function stubs(
   calls: { argv: readonly string[]; stdin?: string }[],
   applyResult: Run = { exitCode: 0, stdout: 'mcp を共有します。\n', stderr: '' },
   pythons: Record<string, Run> = { python3: REAL },
+  shared: Record<string, unknown> = { setup: true, mode: 'all', on: true, stored: true },
+  hold?: Promise<void>,
 ) {
+  on('session.id', () => ({ value: 'sess-1' }))
   on('session.start', () => ({ cwd: '/w/demo' }))
   on('command.register', () => ({ value: undefined }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('process.run', ($: any, e: any) => {
+  on('process.run', async ($: any, e: any) => {
     calls.push({ argv: e.argv, stdin: e.init?.stdin })
     const c = e.argv.indexOf('-c')
     if (c > 0) {
@@ -71,7 +74,8 @@ function stubs(
       return { value: probe }
     }
     const args = e.argv.slice(e.argv.findIndex((a: string) => a.endsWith('ccshare.py')) + 1)
-    if (args[0] === 'apply') return { value: applyResult }
+    if (args[0] === 'shared') return { value: { exitCode: 0, stdout: JSON.stringify(shared), stderr: '' } }
+    if (args[0] === 'apply') return hold ? hold.then(() => ({ value: applyResult })) : { value: applyResult }
     const i = args.indexOf('--project')
     const out = i >= 0 ? SESSIONS[args[i + 1]] : STATE
     return { value: { exitCode: 0, stdout: JSON.stringify(out), stderr: '' } }
@@ -217,4 +221,52 @@ test('プロジェクトごと共有にすると、その会話はすべてチ�
   await ui.press({ key: 'tab-sessions' })
   expect(await ui.find({ key: 'session-l2-cccccccc', text: /\[x\]/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: '未保存の変更 1 件' })).toBeDefined()
+})
+
+const BESIDE = {
+  plugin: 'session-share',
+  component: 'BesidePrompt',
+  viewport: { columns: 120, rows: 40 },
+  props: { maxColumns: 40, floatRows: 0, floatColumns: 0, isWorking: false, view: {} },
+} as const
+
+test('入力欄の右に、この会話を共有しているかを出す', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await tick()
+  const ui = await $.ui.mount({ ...BESIDE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: '● 共有済み' })).toBeDefined()
+  const run = calls.find((c) => c.argv.includes('shared'))
+  expect(run?.argv.slice(-4)).toEqual(['--session', 'sess-1', '--project', '/w/demo'])
+})
+
+test('共有していない会話には「共有なし」を出す', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls, undefined, undefined, { setup: true, mode: 'none', on: false, stored: false })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/w/local' })
+  await tick()
+  const ui = await $.ui.mount({ ...BESIDE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: '○ 共有なし' })).toBeDefined()
+})
+
+test('保存している間はインジケーターを出す', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  let release = () => {}
+  const hold = new Promise<void>((r) => (release = r))
+  stubs(on, calls, undefined, undefined, undefined, hold)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'item-mcp' })
+  await ui.press({ key: 'save' })
+  await tick()
+  expect(await ui.find({ text: /保存しています…/ })).toBeDefined()
+  expect(await ui.find({ key: 'save', text: '保存中…' })).toBeDefined()
+  release()
+  await tick()
+  await tick()
+  expect(await ui.find({ text: /保存しています…/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: '保存しました。全デバイスに反映されます。' })).toBeDefined()
 })
