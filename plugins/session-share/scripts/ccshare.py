@@ -2877,6 +2877,10 @@ def claude_command():
     found = shutil.which("claude")
     if found:
         return [found]
+    # PATH に無くても、この Claude Code (デスクトップアプリに入っているものを含む) が自分の場所を教えてくれる
+    exe = os.environ.get("CLAUDE_CODE_EXECPATH")
+    if exe and Path(exe).is_file() and Path(exe).name.lower().startswith("claude") and not exe.endswith(".js"):
+        return [exe]
     home = home_dir()
     for p in ([home / ".local" / "bin" / "claude.exe", Path(os.environ.get("APPDATA", "")) / "npm" / "claude.cmd"] if is_windows()
               else [home / ".local" / "bin" / "claude", home / ".claude" / "local" / "claude",
@@ -2994,6 +2998,221 @@ def cmd_open(args):
               "  " + manual,
               "または、デスクトップアプリの入力欄で /resume と打ち、一覧から選んでも再開できます。"]
     raise RuntimeError("\n".join(lines))
+
+
+# ---------------------------------------------------------------- プラグインの更新
+# 新しい版があるかを確かめ、公式の `claude plugin marketplace update` と `claude plugin update` で更新する。
+# どちらも利用者が頼んだときだけ動く (確かめるのは軽い読み取りだけで、結果は ~/.ccshare/update-check.json に置く)。
+# 更新した版は、Claude Code で /reload-plugins を実行するか、開き直すと使われる。
+
+PLUGIN_NAME = "session-share"
+UPDATE_CHECK_HOURS = 12
+
+
+def plugin_root():
+    return Path(__file__).resolve().parent.parent
+
+
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))[:3])
+
+
+def same_path(a, b):
+    try:
+        return bool(a) and os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+    except OSError:
+        return False
+
+
+def plugin_install():
+    """installed_plugins.json から、このプラグインをどのマーケットプレイスから入れたかを探す。
+    {"id", "marketplace", "scope", "version", "source": 元の場所の設定, "location", "rel"} か None"""
+    pdir = claude_dir() / "plugins"
+    installed = load_json(pdir / "installed_plugins.json", {}).get("plugins") or {}
+    found = []
+    for pid, entries in installed.items():
+        name, _, mkt = pid.partition("@")
+        if name != PLUGIN_NAME or not mkt:
+            continue
+        for e in entries if isinstance(entries, list) else [entries]:
+            if isinstance(e, dict):
+                found.append((pid, mkt, e))
+    if not found:
+        return None
+    # このスクリプトが入っている場所のものを優先する (同じプラグインを複数のスコープに入れていることがある)
+    pid, mkt, e = next((f for f in found if same_path(f[2].get("installPath"), plugin_root())), found[0])
+    known = load_json(pdir / "known_marketplaces.json", {}).get(mkt) or {}
+    rel = (e.get("entryDeclarations") or {}).get("relativeSource")
+    if not rel:
+        for p in (load_json(Path(known.get("installLocation") or "-") / ".claude-plugin" / "marketplace.json", {}).get("plugins") or []):
+            if p.get("name") == PLUGIN_NAME and isinstance(p.get("source"), str):
+                rel = p["source"]
+    rel = "/".join(x for x in str(rel or "./plugins/" + PLUGIN_NAME).replace("\\", "/").split("/") if x not in ("", "."))
+    return {"id": pid, "marketplace": mkt, "scope": e.get("scope") or "user", "version": e.get("version"),
+            "source": known.get("source") or {}, "location": known.get("installLocation"), "rel": rel}
+
+
+def http_text(url, timeout=15):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "session-share", "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8")
+
+
+def latest_version(inst):
+    """マーケットプレイスの元の場所にある、いちばん新しい版の番号。確かめられなければ RuntimeError。"""
+    src = inst["source"]
+    kind = src.get("source")
+    rel = inst["rel"] + "/.claude-plugin/plugin.json"
+    repo = src.get("repo") if kind == "github" else None
+    if kind in ("git", "url") and not repo:
+        m = re.match(r"(?:https://|git@|ssh://git@)github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", src.get("url") or "")
+        repo = m.group(1) if m else None
+    errors = []
+    if kind == "directory":
+        v = load_json(Path(src.get("path") or "-") / rel, {}).get("version")
+        if v:
+            return v
+        errors.append("{} を読めません".format(Path(src.get("path") or "-") / rel))
+    if repo:
+        try:
+            return json.loads(http_text("https://raw.githubusercontent.com/{}/{}/{}".format(repo, src.get("ref") or "HEAD", rel)))["version"]
+        except Exception as e:  # noqa: オフラインなど。git でも試す
+            errors.append("GitHub: {}".format(getattr(e, "reason", None) or e))
+    loc = inst.get("location")
+    if loc and (Path(loc) / ".git").exists() and shutil.which("git"):
+        # 手元にあるマーケットプレイスの複製で、元の場所の最新を取ってきて読む (作業ツリーは変えない)
+        ref = src.get("ref") or "HEAD"
+        f = subprocess.run(["git", "-C", loc, "fetch", "--quiet", "--depth", "1", "origin", ref],
+                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        if f.returncode == 0:
+            r = subprocess.run(["git", "-C", loc, "show", "FETCH_HEAD:" + rel], capture_output=True, text=True, timeout=30)
+            if r.returncode == 0:
+                try:
+                    return json.loads(r.stdout)["version"]
+                except (ValueError, KeyError):
+                    pass
+        errors.append("git: " + ((f.stderr or "").strip().splitlines() or ["取得できません"])[-1])
+    if not errors:
+        errors.append("取得元 ({}) から読めません".format(src.get("url") or src.get("path") or kind or "不明"))
+    raise RuntimeError("新しい版を確かめられませんでした (オフラインかもしれません): " + " / ".join(errors))
+
+
+def update_info(force=False):
+    """{"current", "latest", "update", "installed", "marketplace", "plugin", "claude", "checked_at", "error"?}"""
+    current = load_json(plugin_root() / ".claude-plugin" / "plugin.json", {}).get("version")
+    inst = plugin_install()
+    claude = claude_command()
+    out = {"current": current, "latest": None, "update": False, "installed": bool(inst),
+           "claude": bool(claude), "marketplace": inst and inst["marketplace"], "plugin": inst and inst["id"]}
+    if not inst:
+        out["error"] = "マーケットプレイスから入れたプラグインではないので、ここでは更新できません。"
+        return out
+    if inst.get("version") and version_tuple(inst["version"]) > version_tuple(current):
+        out["installed_version"] = inst["version"]  # 更新済みで、まだ /reload-plugins していない
+    cache_file = ccshare_dir() / "update-check.json"
+    cache = load_json(cache_file, {})
+    fresh = (cache.get("marketplace") == inst["marketplace"] and cache.get("latest")
+             and datetime.datetime.now().timestamp() - float(cache.get("at") or 0) < UPDATE_CHECK_HOURS * 3600)
+    if fresh and not force:
+        latest = cache["latest"]
+    else:
+        try:
+            latest = latest_version(inst)
+        except Exception as e:  # noqa
+            out["error"] = str(e)
+            return out
+        try:
+            ccshare_dir().mkdir(parents=True, exist_ok=True)
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump({"marketplace": inst["marketplace"], "latest": latest, "at": datetime.datetime.now().timestamp()}, f)
+        except OSError:
+            pass
+    out.update(latest=latest, checked_at=now(),
+               update=version_tuple(latest) > version_tuple(out.get("installed_version") or current))
+    return out
+
+
+def manual_update_lines(inst_id, mkt):
+    return ["ターミナル (Windows は PowerShell) で次の 2 行を実行し、Claude Code で /reload-plugins と打つか、アプリを開き直してください:",
+            "  claude plugin marketplace update {}".format(mkt),
+            "  claude plugin update {}".format(inst_id)]
+
+
+def run_claude(claude, args, timeout=300):
+    """claude を実行して (終了コード, 最後の JSON 行 か None, 出力)。画面は出さない。"""
+    kw = {}
+    if is_windows():
+        kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    try:
+        r = subprocess.run(claude + args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env=desktop_env(), stdin=subprocess.DEVNULL, timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:
+        return None, None, "{} 秒たっても終わりませんでした。".format(timeout)
+    except OSError as e:
+        return None, None, str(e)
+    result = None
+    for line in reversed((r.stdout or "").splitlines()):
+        if line.strip().startswith("{"):
+            try:
+                result = json.loads(line)
+                break
+            except ValueError:
+                pass
+    return r.returncode, result, plain_output((r.stdout or "") + "\n" + (r.stderr or ""))
+
+
+def cmd_update(args):
+    """新しい版を確かめる (--check) / 公式の claude plugin コマンドで更新する。"""
+    info = update_info(force=args.force or not args.check)
+    if args.check:
+        if args.json:
+            print(json.dumps(info, ensure_ascii=False))
+            return
+        print("session-share v{}".format(info["current"]))
+        if info.get("error"):
+            print(info["error"])
+        elif info.get("installed_version") and not info["update"]:
+            print("v{} に更新済みです。/reload-plugins と打つか、開き直すと使われます。".format(info["installed_version"]))
+        elif info["update"]:
+            print("新しい版 v{} があります。/session-share:update で更新できます。".format(info["latest"]))
+        else:
+            print("最新です。")
+        return
+    inst = plugin_install()
+    if not inst:
+        raise RuntimeError(info.get("error"))
+    if info.get("error"):
+        raise RuntimeError(info["error"])
+    if not info["update"]:
+        msg = ("v{} に更新済みです。/reload-plugins と打つか、開き直すと使われます。".format(info["installed_version"])
+               if info.get("installed_version") else "最新です (v{})。".format(info["current"]))
+        print(json.dumps({"updated": False, "version": info.get("installed_version") or info["current"], "message": msg}, ensure_ascii=False)
+              if args.json else msg)
+        return
+    claude = claude_command()
+    if not claude:
+        raise RuntimeError("\n".join(
+            ["claude コマンドが見つからないので、ここからは更新できません。"]
+            + manual_update_lines(inst["id"], inst["marketplace"])
+            + ["claude コマンドが無いときは、先に Claude Code (コマンド版) を入れてください: https://code.claude.com/docs/en/setup"]))
+    code, res, out = run_claude(claude, ["plugin", "marketplace", "update", inst["marketplace"], "--json"])
+    if code != 0 or (res and res.get("outcome") not in (None, "ok")):
+        raise RuntimeError("\n".join(["マーケットプレイスを更新できませんでした。", (res or {}).get("message") or out]
+                                     + manual_update_lines(inst["id"], inst["marketplace"])))
+    code, res, out = run_claude(claude, ["plugin", "update", inst["id"], "--scope", inst["scope"], "--json"])
+    if code != 0 or not res or res.get("outcome") != "ok":
+        raise RuntimeError("\n".join(["更新できませんでした。", (res or {}).get("message") or out]
+                                     + manual_update_lines(inst["id"], inst["marketplace"])))
+    new = res.get("newVersion") or info["latest"]
+    old = res.get("oldVersion") or info["current"]
+    msg = "v{} から v{} に更新しました。/reload-plugins と打つか、開き直すと使われます。".format(old, new)
+    if res.get("updateOutcome") not in (None, "updated"):
+        msg = res.get("message") or msg
+    if args.json:
+        print(json.dumps({"updated": True, "old": old, "new": new, "message": msg}, ensure_ascii=False))
+    else:
+        print(msg)
 
 
 def cmd_apply(args):
@@ -3133,6 +3352,11 @@ def main():
     a.add_argument("--print-command", action="store_true", help="開かずに、手で実行するコマンドを表示する")
     a.add_argument("--timeout", type=int, default=90, help=argparse.SUPPRESS)
     a.set_defaults(fn=cmd_open)
+    a = sp.add_parser("update", help="プラグインの新しい版を確かめる / 更新する (claude plugin update)")
+    a.add_argument("--check", action="store_true", help="確かめるだけ (12 時間以内に確かめていれば、その結果を使う)")
+    a.add_argument("--force", action="store_true", help="前の結果を使わずに確かめ直す")
+    a.add_argument("--json", action="store_true", help="結果を JSON で出す (設定画面用)")
+    a.set_defaults(fn=cmd_update)
     a = sp.add_parser("auto", help="起動時 pull / 終了時 push の自動化 (このデバイス)")
     a.add_argument("state", nargs="?", choices=["on", "off"])
     a.set_defaults(fn=cmd_auto)

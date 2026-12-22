@@ -16,6 +16,7 @@ A Claude Code plugin that shares your **conversation history and settings** betw
 - `/session-share:prune` removes old conversations from the sync repository and can squash its git history to reclaim space
 - `/session-share:exclude` keeps a whole project or a single conversation out of sync, or toggle them in the `/session-share-settings` pane
 - Plan-mode plans travel with their conversation. Pre-edit snapshots (file-history) and MCP server settings (without secret values) can be shared too
+- When a new version is out, the settings pane and the band above the prompt say so, and the pane's update button installs it ([Updating the plugin](#updating-the-plugin))
 
 Project files themselves are expected to be shared with Git. This plugin only shares Claude Code's own data.
 
@@ -60,6 +61,7 @@ Project files themselves are expected to be shared with Git. This plugin only sh
 | `/session-share:slim [hooks\|images] [on\|off]` | Trim hook output and images from the shared copy |
 | `/session-share:prune [--older-than DAYS] [--squash]` | Remove old conversations from the sync repository / squash its history |
 | `/session-share:status` | Show the current state |
+| `/session-share:update [--check]` | Check for a new version of the plugin and update it (`--check` only checks) |
 
 ### Resume in the desktop app
 
@@ -70,6 +72,14 @@ Pulled conversations can also be continued in the Code tab of the Claude desktop
 - Type `/resume` in the desktop app's prompt box and pick it from the list (a feature of the app).
 
 The first two run Claude Code's official `claude --desktop --resume <ID>` in the conversation's folder. The conversation joins the app's sidebar and continues where it left off. session-share never writes the app's files. This needs the `claude` command (Claude Code v2.1.285 or later), signed in with a Claude subscription (Pro, Max and so on). A conversation that is running in another terminal or in the background can't be opened. If it fails, run the command it prints in a terminal to see why.
+
+### Updating the plugin
+
+When a new version is out, the band above the prompt shows `新しい版 vX.Y.Z があります` (a new version is available). Its button opens the settings pane: press **更新する** (update) at the top, then **今すぐ反映する** (apply now) to switch to the new version without restarting. Apply now is the same as typing `/reload-plugins`, which also works in the Desktop app's prompt. If the new version doesn't show up, restart the app. Your sharing settings and sessions are kept.
+
+- The plugin checks for a new version when Claude Code starts and when the pane opens, at most once every 12 hours (**新しい版を確かめる** checks again now). It only reads the marketplace's `plugin.json`. If it can't check, for example offline, everything else keeps working.
+- It only updates when you press the button or run `/session-share:update`. It runs Claude Code's own commands, `claude plugin marketplace update claude-session-share` and `claude plugin update session-share@claude-session-share`.
+- It looks for the `claude` command on PATH, then falls back to the running Claude Code (including the one inside the Desktop app). If neither is found, the pane shows how to update by hand: run the two commands above in a terminal (PowerShell on Windows), then type `/reload-plugins` or restart the app. You can install the `claude` command from [Claude Code setup](https://code.claude.com/docs/en/setup).
 
 ## Using a cloud drive
 
@@ -179,6 +189,7 @@ bash tests/setup.sh           # setup with no argument (creates the repository w
 bash tests/large.sh           # splitting large conversations, and recovering from a rejected push
 bash tests/linked.sh          # exclusions, and sharing plans, snapshots and MCP settings
 bash tests/choose.sh          # the listing (choices) and apply commands behind the settings pane and /session-share:choose
+bash tests/update.sh          # checking for and installing a new plugin version (claude plugin update)
 (cd plugins/session-share && claude plugin test)   # the settings pane (a mod): toggling and saving
 ```
 

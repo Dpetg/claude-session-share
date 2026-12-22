@@ -78,6 +78,11 @@ const tick = () => new Promise((r) => setTimeout(r, 20))
 type Run = { exitCode: number; stdout: string; stderr: string }
 const REAL: Run = { exitCode: 0, stdout: 'ccshare-python True\n', stderr: '' }
 
+// ccshare update --check --json / update --json の答え (テストごとに差し替える)
+const UP_TO_DATE: Run = { exitCode: 0, stdout: JSON.stringify({ current: '0.16.0', latest: '0.16.0', update: false, installed: true, claude: true, marketplace: 'claude-session-share', plugin: 'session-share@claude-session-share' }), stderr: '' }
+let updateCheck: Run = UP_TO_DATE
+let updateApply: Run = { exitCode: 0, stdout: '{}', stderr: '' }
+
 // pythons: 呼び方 ('python3' / 'python' / 'py -3') ごとの、確認用コードへの答え。無いものは「見つからない」
 function stubs(
   on: any,
@@ -103,6 +108,7 @@ function stubs(
       return { value: probe }
     }
     const args = e.argv.slice(e.argv.findIndex((a: string) => a.endsWith('ccshare.py')) + 1)
+    if (args[0] === 'update') return { value: args.includes('--check') ? updateCheck : updateApply }
     if (args[0] === 'shared') return { value: { exitCode: 0, stdout: JSON.stringify(shared), stderr: '' } }
     if (args[0] === 'open') return { value: args[1] === 's1-bbbbbbbb' ? { exitCode: 1, stdout: '', stderr: 'ccshare: デスクトップアプリで開けませんでした (終了コード 1)。\nそのセッションが、ほかのターミナルで動いていない' } : { exitCode: 0, stdout: 'デスクトップアプリで開きます\n', stderr: '' } }
     if (args[0] === 'apply') return hold ? hold.then(() => ({ value: applyResult })) : { value: applyResult }
@@ -446,4 +452,102 @@ test('取り込み済みのセッションを、デスクトップアプリで�
   await ui.press({ key: 'open-s1-bbbbbbbb' })
   await tick()
   expect(await ui.find({ type: 'Text', text: /デスクトップアプリで開けませんでした/ })).toBeDefined()
+})
+
+const NEWER = { current: '0.16.0', latest: '0.17.0', update: true, installed: true, claude: true, marketplace: 'claude-session-share', plugin: 'session-share@claude-session-share' }
+
+test('新しい版があれば帯と設定画面で知らせ、ボタンで更新して、/reload-plugins で反映する', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  updateCheck = { exitCode: 0, stdout: JSON.stringify(NEWER), stderr: '' }
+  updateApply = { exitCode: 0, stdout: JSON.stringify({ updated: true, old: '0.16.0', new: '0.17.0', message: 'v0.16.0 から v0.17.0 に更新しました。' }), stderr: '' }
+  const reloads: string[] = []
+  stubs(on, calls)
+  on('command.run', { command: 'reload-plugins' }, ($: any, e: any) => {
+    reloads.push(e.command)
+    return { text: 'Reloaded' }
+  })
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await tick()
+  // 起動したときに確かめるだけで、更新はしない
+  expect(calls.some((c) => c.argv.includes('update') && c.argv.includes('--check'))).toBe(true)
+  expect(calls.some((c) => c.argv.includes('update') && !c.argv.includes('--check'))).toBe(false)
+  const band = await $.ui.mount({ plugin: 'session-share', component: 'AbovePrompt', surface: 'desktop', viewport: { columns: 120, rows: 40 }, props: { hasSurvey: false } } as any)
+  expect(await band.find({ type: 'Text', text: '新しい版 v0.17.0 があります' })).toBeDefined()
+  await band.press({ key: 'open-settings' })
+  await tick()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: '新しい版 v0.17.0 があります (今は v0.16.0)' })).toBeDefined()
+  expect(await ui.find({ key: 'item-plans' })).toBeDefined() // ほかの機能もそのまま使える
+  await ui.press({ key: 'run-update' })
+  await tick()
+  const run = calls.find((c) => c.argv.includes('update') && !c.argv.includes('--check'))
+  expect(run!.argv.slice(-2)).toEqual(['update', '--json'])
+  expect(await ui.find({ type: 'Text', text: 'v0.17.0 に更新しました。' })).toBeDefined()
+  expect(await band.find({ type: 'Text', text: 'v0.17.0 に更新済み (/reload-plugins で反映)' })).toBeDefined()
+  await ui.press({ key: 'reload-plugins' })
+  await tick()
+  expect(reloads).toEqual(['reload-plugins'])
+  updateCheck = UP_TO_DATE
+})
+
+test('新しい版を確かめられなくても (オフライン)、ほかの機能は使え、もう一度確かめられる', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  updateCheck = { exitCode: 1, stdout: '', stderr: 'ccshare: <urlopen error [Errno 11001] getaddrinfo failed>' }
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /新しい版を確かめられませんでした \(オフラインかもしれません\)/ })).toBeDefined()
+  expect(await ui.find({ key: 'item-plans' })).toBeDefined()
+  expect(await ui.find({ key: 'run-update' })).toBeUndefined()
+  updateCheck = { exitCode: 0, stdout: JSON.stringify(NEWER), stderr: '' }
+  await ui.press({ key: 'check-update' })
+  await tick()
+  const checks = calls.filter((c) => c.argv.includes('--check'))
+  expect(checks[checks.length - 1].argv).toContain('--force')
+  expect(await ui.find({ key: 'run-update' })).toBeDefined()
+  updateCheck = UP_TO_DATE
+})
+
+test('claude コマンドが無ければ、更新ボタンの代わりに手で更新する方法を出す', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  updateCheck = { exitCode: 0, stdout: JSON.stringify({ ...NEWER, claude: false }), stderr: '' }
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ key: 'run-update' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /claude plugin update session-share@claude-session-share/ })).toBeDefined()
+  updateCheck = UP_TO_DATE
+})
+
+test('更新に失敗したら理由と手順を出し、ほかの機能はそのまま使える', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  updateCheck = { exitCode: 0, stdout: JSON.stringify(NEWER), stderr: '' }
+  updateApply = { exitCode: 1, stdout: '', stderr: 'ccshare: 更新できませんでした。\nネットワークに接続できません\nターミナル (Windows は PowerShell) で次の 2 行を実行し' }
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'run-update' })
+  await tick()
+  expect(await ui.find({ type: 'Text', text: 'ネットワークに接続できません' })).toBeDefined()
+  expect(await ui.find({ key: 'run-update' })).toBeDefined()
+  expect(await ui.find({ key: 'item-plans' })).toBeDefined()
+  updateCheck = UP_TO_DATE
+})
+
+test('最新なら版を出し、ボタンで確かめ直せる', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: 'session-share v0.16.0 (最新)' })).toBeDefined()
+  expect(await ui.find({ key: 'check-update' })).toBeDefined()
 })
