@@ -55,6 +55,31 @@ assert on == {"a1": False, "a2": True, "a3": False}, on' "一部だけ共有の�
 (cd "$PN" && dev python3 "$S" shared --session n1) | json 'assert s["mode"] == "none" and not s["on"], s' "未共有のプロジェクトの印"
 CCSHARE_DIR="$T/none" python3 "$S" shared | json 'assert s == {"setup": False}, s' "未設定のときの印"
 
+# デスクトップアプリのセクション (読むだけ)。アプリの保存のしかたをまねたフォルダを用意する
+D="$T/desktop"; mkdir -p "$D/claude-code-sessions/acc/org"
+cat > "$D/claude_desktop_config.json" <<'J'
+{"preferences": {"dframe-group-scopes": {"acc/org": {
+  "groups": [{"id": "cg-1", "name": "事務所", "mode": "code"}, {"id": "cg-2", "name": "勉強", "mode": "code"}, {"id": "cg-9", "name": "チャット", "mode": "chat"}],
+  "assignments": {"code:local_u1": "cg-1", "code:local_u2": "cg-1", "code:local_u3": "cg-2", "code:local_u9": "cg-1"},
+  "order": {}}}}, "preferences": {"dframe-group-scopes": {"acc/org": {
+  "groups": [{"id": "cg-1", "name": "事務所", "mode": "code"}, {"id": "cg-2", "name": "勉強", "mode": "code"}, {"id": "cg-9", "name": "チャット", "mode": "chat"}],
+  "assignments": {"code:local_u1": "cg-1", "code:local_u2": "cg-1", "code:local_u3": "cg-2", "code:local_u9": "cg-1"},
+  "order": {}}}}}
+J
+echo '{"sessionId": "local_u1", "cliSessionId": "a1"}' > "$D/claude-code-sessions/acc/org/local_u1.json"
+echo '{"sessionId": "local_u2", "cliSessionId": "n1"}' > "$D/claude-code-sessions/acc/org/local_u2.json"
+echo '{"sessionId": "local_u3", "cliSessionId": "a3"}' > "$D/claude-code-sessions/acc/org/local_u3.json"
+echo '{"sessionId": "local_u9", "cliSessionId": "zz"}' > "$D/claude-code-sessions/acc/org/local_u9.json"
+sum_before=$(cat "$D/claude_desktop_config.json" "$D"/claude-code-sessions/acc/org/* | cksum)
+CCSHARE_DESKTOP_DIR="$D" dev python3 "$S" choices --sections | json '
+assert s["found"], s
+g = {x["name"]: x for x in s["sections"]}
+assert list(g) == ["事務所", "勉強"], list(g)
+assert sorted((r["key"], r["id"]) for r in g["事務所"]["sessions"]) == [("example.com/me/app", "a1"), ("notes", "n1")], g["事務所"]
+assert [(r["id"], r["on"]) for r in g["勉強"]["sessions"]] == [("a3", False)], g["勉強"]' "デスクトップアプリのセクション"
+test "$sum_before" = "$(cat "$D/claude_desktop_config.json" "$D"/claude-code-sessions/acc/org/* | cksum)" || fail "アプリのファイルを書き換えた"
+CCSHARE_DESKTOP_DIR="$T/no-desktop" dev python3 "$S" choices --sections | json 'assert s == {"found": False, "sections": []}, s' "アプリが無いときのセクション"
+
 # もう 1 つ足す / 1 つ外す
 dev python3 "$S" apply '{"sessions": [{"key": "example.com/me/app", "id": "a1", "share": true}, {"key": "example.com/me/app", "id": "a2", "share": false}]}' >/dev/null
 test -f "$P/a1.jsonl" && test ! -e "$P/a2.jsonl" || fail "会話の追加と取り消し"

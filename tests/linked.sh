@@ -81,7 +81,7 @@ echo "== プロジェクトの除外"
 (cd "$QA" && dev A python3 "$S" push --no-settings) >/dev/null
 test -d "$STORE/projects/example.com_me_secret" || fail "準備: secret プロジェクトが送られていない"
 (cd "$QA" && dev A python3 "$S" exclude project) | tee "$T/o.txt"
-has "セクション example.com/me/secret" "$T/o.txt" || fail "プロジェクトの除外の表示"
+has "作業フォルダ example.com/me/secret" "$T/o.txt" || fail "プロジェクトの除外の表示"
 test ! -e "$STORE/projects/example.com_me_secret" || fail "除外したプロジェクトが共有先に残っている"
 (cd "$QA" && dev A python3 "$S" push --no-settings) | tee "$T/o.txt"
 has "同期から除外しています" "$T/o.txt" || fail "除外したプロジェクトの push で知らせない"

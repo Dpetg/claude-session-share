@@ -53,6 +53,18 @@ const SESSIONS: Record<string, unknown> = {
   },
 }
 
+// デスクトップアプリのセクション (choices --sections の答え)
+const SECTIONS = {
+  found: true,
+  sections: [
+    { id: 'cg-1', name: '事務所の仕事', sessions: [
+      { key: 'example.com/me/demo', id: 's2-aaaaaaaa', title: '請求データの取り込み', last: '2026-12-02 10:00', local: true, shared: true, excluded: false, on: true, size: '1 KB' },
+      { key: 'example.com/me/local', id: 'l1-dddddddd', title: 'まだ共有していない会話 1', last: '2026-12-03 10:00', local: true, shared: false, excluded: false, on: false, size: '1 KB' },
+    ] },
+    { id: 'cg-2', name: '勉強', sessions: [] },
+  ],
+}
+
 const PANE = {
   plugin: 'session-share',
   component: 'Pane',
@@ -93,13 +105,14 @@ function stubs(
     const args = e.argv.slice(e.argv.findIndex((a: string) => a.endsWith('ccshare.py')) + 1)
     if (args[0] === 'shared') return { value: { exitCode: 0, stdout: JSON.stringify(shared), stderr: '' } }
     if (args[0] === 'apply') return hold ? hold.then(() => ({ value: applyResult })) : { value: applyResult }
+    if (args.includes('--sections')) return { value: { exitCode: 0, stdout: JSON.stringify(SECTIONS), stderr: '' } }
     const i = args.indexOf('--project')
     const out = i >= 0 ? SESSIONS[args[i + 1]] : STATE
     return { value: { exitCode: 0, stdout: JSON.stringify(out), stderr: '' } }
   })
 }
 
-test('項目・セクション・セッションを切り替えて、まとめて保存する', async ($, on) => {
+test('項目・作業フォルダ・セッションを切り替えて、まとめて保存する', async ($, on) => {
   const calls: { argv: readonly string[]; stdin?: string }[] = []
   stubs(on, calls)
   await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
@@ -120,11 +133,11 @@ test('項目・セクション・セッションを切り替えて、まとめ�
   await ui.press({ key: 'tab-share' })
   await ui.press({ key: 'project-example.com/me/notes' })
 
-  // 今のセッションのセクション (/w/demo) は、はじめから開いている
+  // 今のセッションの作業フォルダ (/w/demo) は、はじめから開いている
   await tick()
   await ui.press({ key: 'tab-share' })
   expect(await ui.find({ key: 'session-s2-aaaaaaaa' })).toBeDefined()
-  expect(await ui.find({ key: 'session-l2-cccccccc' })).toBeUndefined() // 閉じているセクションのセッションは出ない
+  expect(await ui.find({ key: 'session-l2-cccccccc' })).toBeUndefined() // 閉じている作業フォルダのセッションは出ない
   await ui.input({ key: 'filter', text: '見積', kind: 'change' })
   expect(await ui.find({ key: 'session-s2-aaaaaaaa' })).toBeUndefined()
   await ui.press({ key: 'session-s1-bbbbbbbb' })
@@ -189,7 +202,7 @@ test('Python が無ければ、試した呼び方と一緒に知らせる', asyn
   expect(calls.some((c) => c.argv.some((a) => a.endsWith('ccshare.py')))).toBe(false)
 })
 
-test('このデバイスのまだ共有していないセクションを開いて、セッションを選んで共有する', async ($, on) => {
+test('このデバイスのまだ共有していない作業フォルダを開いて、セッションを選んで共有する', async ($, on) => {
   const calls: { argv: readonly string[]; stdin?: string }[] = []
   stubs(on, calls)
   await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
@@ -200,7 +213,7 @@ test('このデバイスのまだ共有していないセクションを開い�
   expect(await ui.find({ key: 'project-example.com/me/local', text: /\[ \] local/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /共有していません · \/w\/local · このデバイスのセッション 2 件/ })).toBeDefined()
 
-  // セクションを開くと、そのセッションが並ぶ
+  // 作業フォルダを開くと、そのセッションが並ぶ
   await ui.press({ key: 'fold-share-example.com/me/local' })
   await tick()
   await ui.press({ key: 'tab-share' })
@@ -225,7 +238,7 @@ test('このデバイスのまだ共有していないセクションを開い�
   })
 })
 
-test('セクションごと共有にすると、そのセッションはすべてチェックが付く', async ($, on) => {
+test('作業フォルダごと共有にすると、そのセッションはすべてチェックが付く', async ($, on) => {
   const calls: { argv: readonly string[]; stdin?: string }[] = []
   stubs(on, calls)
   await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
@@ -290,7 +303,7 @@ test('保存している間はインジケーターを出す', async ($, on) => 
   expect(await ui.find({ type: 'Text', text: '保存しました。共有の設定は全デバイスに反映されます。' })).toBeDefined()
 })
 
-test('共有先のセクションを開き、取り込み先を決めて、選んだセッションだけ取り込む', async ($, on) => {
+test('共有先の作業フォルダを開き、取り込み先を決めて、選んだセッションだけ取り込む', async ($, on) => {
   const calls: { argv: readonly string[]; stdin?: string }[] = []
   stubs(on, calls)
   await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
@@ -298,13 +311,13 @@ test('共有先のセクションを開き、取り込み先を決めて、選�
   await tick()
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'tab-pull' })
-  // 共有先のセクションが、各デバイスでの名前で並ぶ。開くと場所・取り込み先の候補・セッションが出る
+  // 共有先の作業フォルダが、各デバイスでの名前で並ぶ。開くと場所・取り込み先の候補・セッションが出る
   expect(await ui.find({ key: 'pull-project-example.com/me/remote', text: /\[ \] remote  まだ取り込んでいません/ })).toBeDefined()
   expect(await ui.find({ key: 'pull-root-example.com/me/remote' })).toBeUndefined()
   await ui.press({ key: 'fold-pull-example.com/me/remote' })
   await tick()
   await ui.press({ key: 'tab-pull' })
-  expect(await ui.find({ type: 'Text', text: /win-pc でのフォルダ: C:\\Users\\me\\Git\\remote/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /win-pc での場所: C:\\Users\\me\\Git\\remote/ })).toBeDefined()
   expect(await ui.find({ key: 'pull-root-example.com/me/remote' })).toBeDefined()
   await ui.input({ key: 'pull-root-example.com/me/remote', text: '/Users/me/projects/remote', kind: 'change' })
   expect(await ui.find({ type: 'Text', text: '変更はありません' })).toBeDefined()
@@ -320,7 +333,7 @@ test('共有先のセクションを開き、取り込み先を決めて、選�
   ])
 })
 
-test('取り込みでセクションにチェックを付けると、新しいセッションもすべて取り込む', async ($, on) => {
+test('取り込みで作業フォルダにチェックを付けると、新しいセッションもすべて取り込む', async ($, on) => {
   const calls: { argv: readonly string[]; stdin?: string }[] = []
   stubs(on, calls)
   await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
@@ -363,4 +376,38 @@ test('右クリックのメニューからも設定画面を開ける', async ($
   await menu.press({ key: 'open-settings' })
   await tick()
   expect(calls.some((c) => c.argv[0] === 'ui.open')).toBe(true)
+})
+
+test('デスクトップアプリのセクションごとに並べて、セクションごと共有できる', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-share' })
+  expect(await ui.find({ key: 'project-example.com/me/demo' })).toBeDefined()
+  await ui.press({ key: 'group-section' })
+  await tick()
+  await ui.press({ key: 'tab-share' })
+  expect(await ui.find({ key: 'project-example.com/me/demo' })).toBeUndefined()
+  expect(await ui.find({ key: 'section-cg-1', text: /事務所の仕事/ })).toBeDefined()
+  expect(await ui.find({ key: 'section-cg-2', text: /勉強/ })).toBeDefined()
+  expect(await ui.find({ key: 'session-l1-dddddddd' })).toBeUndefined() // 閉じている
+  await ui.press({ key: 'fold-section-cg-1' })
+  expect(await ui.find({ key: 'session-l1-dddddddd', text: /作業フォルダ local/ })).toBeDefined()
+  // 一部だけ共有しているセクションを押すと、すべて共有する
+  await ui.press({ key: 'section-cg-1' })
+  expect(await ui.find({ type: 'Text', text: '未保存の変更 1 件' })).toBeDefined()
+  await ui.press({ key: 'save' })
+  await tick()
+  const apply = calls.find((c) => c.argv.includes('apply'))
+  expect(JSON.parse(apply!.stdin!)).toEqual({
+    items: {},
+    projects: {},
+    sessions: [{ key: 'example.com/me/local', id: 'l1-dddddddd', share: true }],
+    roots: { 'example.com/me/local': '/w/local' },
+    pull: [],
+  })
+  expect(calls.filter((c) => c.argv.includes('--sections')).length).toBeGreaterThanOrEqual(1)
 })

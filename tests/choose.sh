@@ -47,7 +47,7 @@ STORE="$T/A/home/.ccshare/store"
 test ! -e "$STORE/projects/example.com_me_demo/sessions/s1.jsonl" || fail "除外した会話が共有先に残っている"
 git -C "$T/remote.git" log --oneline | grep "settings from devA" >/dev/null || fail "共有先に送られていない"
 dev python3 "$S" choices | python3 -c "import json,sys;s=json.load(sys.stdin);i={x['name']:x['on'] for x in s['items']};assert i['mcp'] and i['rules'],i" || fail "項目が切り替わらない"
-dev python3 "$S" apply '{"projects": {"example.com/me/demo": true}}' | grep -F "セクション example.com/me/demo" >/dev/null || fail "プロジェクトの除外"
+dev python3 "$S" apply '{"projects": {"example.com/me/demo": true}}' | grep -F "作業フォルダ example.com/me/demo" >/dev/null || fail "プロジェクトの除外"
 test ! -e "$STORE/projects/example.com_me_demo" || fail "除外したプロジェクトが共有先に残っている"
 dev python3 "$S" apply '{"projects": {"example.com/me/demo": false}, "sessions": [{"key": "example.com/me/demo", "id": "s1", "excluded": false}]}' >/dev/null
 (cd "$PA" && dev python3 "$S" push --no-settings) >/dev/null

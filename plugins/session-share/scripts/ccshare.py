@@ -14,11 +14,11 @@
       projects/<key>/sessions/<id>.jsonl.001, .002 ...
                                            40MB を超えるセッションは行単位で分割して置く
       projects/<key>/sessions/<id>/        サブエージェント等の付随ファイル
-      projects/<key>/memory/               セクションの自動メモリ
+      projects/<key>/memory/               作業フォルダの自動メモリ
       projects/<key>/plans/                セッションで作ったプラン (プランモード) のファイル
       projects/<key>/file-history/<id>/    セッションの編集前スナップショット (チェックポイントの復元用, 任意)
-      projects/<key>/mcp.json              このセクションだけの MCP サーバ (local スコープ, 秘密情報は除く, 任意)
-      mcp.json                             全セクション共通の MCP サーバ (user スコープ, 秘密情報は除く, 任意)
+      projects/<key>/mcp.json              この作業フォルダだけの MCP サーバ (local スコープ, 秘密情報は除く, 任意)
+      mcp.json                             全作業フォルダ共通の MCP サーバ (user スコープ, 秘密情報は除く, 任意)
       ccshare.json                         全デバイス共通のオプション (秘密情報の扱い・除外・共有する項目)
 
 ローカル設定 (同期しない): ~/.ccshare/config.json, ~/.ccshare/state.json
@@ -49,7 +49,7 @@ CONFIG_ITEMS = ["settings.json", "CLAUDE.md", "keybindings.json",
                 "agents", "commands", "skills", "output-styles", "hooks"]
 # 追加で共有できる (Claude Code が既定では作らない) もの。`ccshare.py items add <名前>` で有効化する
 OPTIONAL_ITEMS = ["rules"]
-# 単純なコピーではなく、セッションやセクションに結び付けて共有するもの。値は既定でオンかどうか
+# 単純なコピーではなく、セッションや作業フォルダに結び付けて共有するもの。値は既定でオンかどうか
 #   plans:        プランモードで作ったプラン (~/.claude/plans/<slug>.md)。セッションと一緒に送る
 #   file-history: 編集前のスナップショット (~/.claude/file-history/<セッションID>/)。別デバイスでもチェックポイントを戻せる
 #   mcp:          ~/.claude.json の MCP サーバ設定 (user / local スコープ)。環境変数・ヘッダの値などの秘密は送らない
@@ -57,7 +57,7 @@ LINKED_ITEMS = {"plans": True, "file-history": False, "mcp": False}
 # 認証情報や端末固有のデータなので共有しない
 NEVER_ITEMS = [".credentials.json", "settings.local.json", "projects", "sessions", "session-env",
                "shell-snapshots", "statsig", "todos", "ide", "file-history", "backups", "plugins"]
-# 環境固有なので比較しない (セクションの .ccshareignore で追加できる)
+# 環境固有なので比較しない (作業フォルダの .ccshareignore で追加できる)
 DEFAULT_IGNORES = [".env", ".env.*", "*.local.*", ".claude/settings.local.json",
                    ".venv/", "venv/", "node_modules/", "__pycache__/", "*.pyc",
                    ".DS_Store", "Thumbs.db", "desktop.ini", ".idea/", ".vscode/"]
@@ -159,7 +159,7 @@ class PathMapper:
         self.home = str(home or home_dir())
         groups = []
         if self.project:
-            # aliases: シンボリックリンク経由など、同じセクションを指す別の表記 (macOS の /var と /private/var 等)
+            # aliases: シンボリックリンク経由など、同じ作業フォルダを指す別の表記 (macOS の /var と /private/var 等)
             groups.append(([self.project] + [str(a) for a in aliases], PH_PROJECT))
         groups.append(([self.home, os.path.realpath(self.home)], PH_HOME))
         self.out_patterns = []
@@ -573,7 +573,7 @@ def device_id(cfg):
     return cfg["device"]
 
 
-# ---------------------------------------------------------------- セクション
+# ---------------------------------------------------------------- 作業フォルダ
 
 def git_remote_key(path):
     r = run(["git", "config", "--get", "remote.origin.url"], cwd=path, check=False)
@@ -640,7 +640,7 @@ def link_project(cfg, path, key=None, quiet=False):
 
 
 def auto_link(cfg, path=None):
-    """カレントディレクトリが未リンクなら、git remote が一致するストア上のセクションに自動でリンクする。"""
+    """カレントディレクトリが未リンクなら、git remote が一致するストア上の作業フォルダに自動でリンクする。"""
     key, root = find_project(cfg, path)
     if key:
         return (None, None) if project_excluded(cfg, key) else (key, root)
@@ -660,16 +660,16 @@ def target_projects(cfg, args):
     if getattr(args, "all", False):
         skipped = [k for k in cfg.get("projects", {}) if k in excluded]
         if skipped:
-            print("同期から除外しているセクション: {}".format(", ".join(skipped)))
+            print("同期から除外している作業フォルダ: {}".format(", ".join(skipped)))
         return [(k, r) for k, r in cfg.get("projects", {}).items() if k not in excluded]
     here, _r = find_project(cfg, getattr(args, "project", None))
     here = here or default_project_key(getattr(args, "project", None))
     if here in excluded:
-        print("このセクション ({}) は同期から除外しています (戻すには include project)。".format(here))
+        print("この作業フォルダ ({}) は同期から除外しています (戻すには include project)。".format(here))
         return []
     key, root = auto_link(cfg, getattr(args, "project", None))
     if not key and args.cmd == "push":
-        # 初めて push するセクションは自動で登録する
+        # 初めて push する作業フォルダは自動で登録する
         path = Path(getattr(args, "project", None) or os.getcwd()).resolve()
         top = run(["git", "rev-parse", "--show-toplevel"], cwd=path, check=False).stdout.strip()
         if not top:
@@ -868,7 +868,7 @@ def state_key(key, sid):
 
 
 def memory_dir(root):
-    """Claude Code がセクションごとに書き溜める自動メモリの場所。"""
+    """Claude Code が作業フォルダごとに書き溜める自動メモリの場所。"""
     return claude_dir() / "projects" / encode_project_dir(root) / "memory"
 
 
@@ -952,7 +952,7 @@ def project_store(cfg, key):
     return store_path(cfg) / "projects" / safe_key(key)
 
 
-# ---------------------------------------------------------------- 共有する項目 (セッション・セクションに結び付くもの)
+# ---------------------------------------------------------------- 共有する項目 (セッション・作業フォルダに結び付くもの)
 
 def linked_items(cfg):
     """plans / file-history / mcp を共有するか ({名前: bool})。共有先に保存されるので全デバイスで共通。"""
@@ -968,7 +968,7 @@ def session_slugs(text):
 
 
 def plans_dir(root=None):
-    """プランの置き場所。設定 plansDirectory があればそれ (相対パスはセクションのルートから)。"""
+    """プランの置き場所。設定 plansDirectory があればそれ (相対パスは作業フォルダのルートから)。"""
     cands = []
     if root:
         cands += [Path(root) / ".claude" / "settings.local.json", Path(root) / ".claude" / "settings.json"]
@@ -1272,7 +1272,7 @@ def mcp_lines(n, missing, conflicts, label, pushed=False):
 # ---------------------------------------------------------------- 同期の除外
 
 def exclusions(cfg):
-    """(除外したセクションのキーの集合, {キー: 除外したセッションIDの集合})。共有先に保存されるので全デバイスで共通。"""
+    """(除外した作業フォルダのキーの集合, {キー: 除外したセッションIDの集合})。共有先に保存されるので全デバイスで共通。"""
     ex = store_options(cfg).get("exclude", {})
     return set(ex.get("projects", [])), {k: set(v) for k, v in ex.get("sessions", {}).items()}
 
@@ -1286,7 +1286,7 @@ def excluded_sessions(cfg, key):
 
 
 def only_sessions(cfg, key):
-    """一部のセッションだけを共有しているセクションなら、そのセッション ID の集合。すべて共有しているなら None。"""
+    """一部のセッションだけを共有している作業フォルダなら、そのセッション ID の集合。すべて共有しているなら None。"""
     only = store_options(cfg).get("only", {})
     return set(only[key]) if key in only else None
 
@@ -1357,7 +1357,7 @@ def push_project(cfg, state, key, root):
     if items["mcp"]:
         try:
             mn2, mc2 = push_mcp(cfg, state, key, root)
-            lines += mcp_lines(mn2, [], mc2, "このセクション", pushed=True)
+            lines += mcp_lines(mn2, [], mc2, "この作業フォルダ", pushed=True)
         except RuntimeError as e:
             lines.append("  " + str(e))
     return lines
@@ -1388,7 +1388,7 @@ def pull_project(cfg, state, key, root, skip=()):
                 what, name))
     if items["mcp"]:
         try:
-            lines += mcp_lines(*pull_mcp(cfg, state, key, root), label="このセクション")
+            lines += mcp_lines(*pull_mcp(cfg, state, key, root), label="この作業フォルダ")
         except RuntimeError as e:
             lines.append("  " + str(e))
     return lines, total
@@ -1597,7 +1597,7 @@ def pull_sessions(cfg, state, key, root, skip=()):
     to_store = store_converter(mapper, SecretFilter(secret_mode(cfg)), slimmer(cfg))
     to_local = lambda o: mapper.walk(o, mapper.to_local)
     skip = set(skip) | excluded_sessions(cfg, key)
-    # このデバイスで「選んだセッションだけ取り込む」セクション: 取り込み済みのセッションの更新と、選んだセッションだけ
+    # このデバイスで「選んだセッションだけ取り込む」作業フォルダ: 取り込み済みのセッションの更新と、選んだセッションだけ
     pick = pull_pick(cfg, key)
     if pick is not None:
         skip |= {sid for sid in stored_sessions(st) if sid not in have and sid not in pick}
@@ -1958,14 +1958,14 @@ def cmd_link(args):
 
 
 def sync_user_mcp(cfg, state, push):
-    """全セクション共通 (user スコープ) の MCP サーバ。items add mcp で有効にしたときだけ。"""
+    """全作業フォルダ共通 (user スコープ) の MCP サーバ。items add mcp で有効にしたときだけ。"""
     if not linked_items(cfg)["mcp"]:
         return []
     try:
         if push:
             n, conflicts = push_mcp(cfg, state)
-            return [l.strip() for l in mcp_lines(n, [], conflicts, "全セクション共通", pushed=True)]
-        return [l.strip() for l in mcp_lines(*pull_mcp(cfg, state), label="全セクション共通")]
+            return [l.strip() for l in mcp_lines(n, [], conflicts, "全作業フォルダ共通", pushed=True)]
+        return [l.strip() for l in mcp_lines(*pull_mcp(cfg, state), label="全作業フォルダ共通")]
     except RuntimeError as e:
         return [str(e)]
 
@@ -2033,7 +2033,7 @@ def cmd_list(args):
             rows.append((last, f.stem, PathMapper(root).to_local(session_title(text))))
         for last, sid, title in sorted(rows, reverse=True)[: args.limit]:
             print("  {}  {}  {}".format(last, sid, title))
-        print("  再開: claude --resume <ID>  (このセクションのディレクトリで)")
+        print("  再開: claude --resume <ID>  (この作業フォルダのディレクトリで)")
 
 
 def dir_size(p):
@@ -2147,28 +2147,28 @@ def remove_linked_data(cfg, name):
 
 
 def resolve_project(cfg, target):
-    """パスかキーからセクションのキーとルートを求める。"""
+    """パスかキーから作業フォルダのキーとルートを求める。"""
     if target and not Path(target).expanduser().is_dir():
         if target in cfg.get("projects", {}) or (store_path(cfg) / "projects" / safe_key(target)).is_dir():
             return target, cfg.get("projects", {}).get(target)
-        sys.exit("ccshare: セクション {} が見つかりません (パスか、status に出るキーを指定してください)".format(target))
+        sys.exit("ccshare: 作業フォルダ {} が見つかりません (パスか、status に出るキーを指定してください)".format(target))
     path = Path(target).expanduser() if target else None
     key, root = find_project(cfg, path)
     if key:
         return key, root
     key = default_project_key(path)
     if not key:
-        sys.exit("ccshare: git リポジトリの外です。セクションのフォルダのパスかキーを指定してください。")
+        sys.exit("ccshare: git リポジトリの外です。作業フォルダのパスかキーを指定してください。")
     top = run(["git", "rev-parse", "--show-toplevel"], cwd=path or os.getcwd(), check=False).stdout.strip()
     return key, str(Path(top).resolve())
 
 
 def resolve_session(cfg, key, root, target):
-    """セッション ID (先頭の数文字でもよい) を求める。省略時はこのセクションで最後に更新したセッション (今のセッション)。"""
+    """セッション ID (先頭の数文字でもよい) を求める。省略時はこの作業フォルダで最後に更新したセッション (今のセッション)。"""
     local = local_sessions(root) if root else {}
     if not target:
         if not local:
-            sys.exit("ccshare: このセクションのセッションが見つかりません。セッション ID を指定してください。")
+            sys.exit("ccshare: この作業フォルダのセッションが見つかりません。セッション ID を指定してください。")
         return max(local.items(), key=lambda kv: kv[1][0].stat().st_mtime)[0]
     ids = set(local) | set(stored_sessions(project_store(cfg, key) / "sessions"))
     if target in ids:
@@ -2182,13 +2182,13 @@ def resolve_session(cfg, key, root, target):
 
 
 def set_excluded(cfg, opts, key, sid=None, excluded=True, root=None):
-    """セクション (sid なし) かセッションを同期から外す / 戻す (保存は呼び出し側)。外したものは共有先から消す。
+    """作業フォルダ (sid なし) かセッションを同期から外す / 戻す (保存は呼び出し側)。外したものは共有先から消す。
     戻り値: 表示用の文"""
     ex = opts.setdefault("exclude", {})
     if sid is None:
         cur = set(ex.get("projects", []))
         ex["projects"] = sorted(cur | {key} if excluded else cur - {key})
-        label = "セクション {}".format(key)
+        label = "作業フォルダ {}".format(key)
     else:
         cur = set(ex.get("sessions", {}).get(key, []))
         cur = cur | {sid} if excluded else cur - {sid}
@@ -2215,7 +2215,7 @@ def set_excluded(cfg, opts, key, sid=None, excluded=True, root=None):
 
 
 def cmd_exclude(args):
-    """セクション・セッションを同期から外す / 戻す。共有先に保存されるので全デバイスで共通。手元のセッションは消さない。"""
+    """作業フォルダ・セッションを同期から外す / 戻す。共有先に保存されるので全デバイスで共通。手元のセッションは消さない。"""
     cfg = load_config()
     store_fetch(cfg)
     if args.what:
@@ -2226,7 +2226,7 @@ def cmd_exclude(args):
         save_json(store_path(cfg) / "ccshare.json", opts)
         store_commit(cfg, "ccshare: {} {} from {}".format(args.cmd, args.what, device_id(cfg)))
     projects, sessions = exclusions(cfg)
-    print("除外しているセクション: " + (", ".join(sorted(projects)) or "(なし)"))
+    print("除外している作業フォルダ: " + (", ".join(sorted(projects)) or "(なし)"))
     print("除外しているセッション:" + ("" if any(sessions.values()) else " (なし)"))
     for key, sids in sorted(sessions.items()):
         for sid in sorted(sids):
@@ -2368,7 +2368,7 @@ def tail_time(p):
 
 
 def local_projects(cfg):
-    """このデバイスで Claude Code を使ったフォルダを、セクションごとにまとめる。
+    """このデバイスで Claude Code を使ったフォルダを、作業フォルダごとにまとめる。
     {キー: {"key", "root", "count": セッションの数}}。フォルダが消えているものは除く。"""
     pdir = claude_dir() / "projects"
     out = {}
@@ -2391,7 +2391,7 @@ def local_projects(cfg):
 
 
 def pull_pick(cfg, key):
-    """このデバイスで、選んだセッションだけを取り込むセクションなら、そのセッション ID の集合。すべて取り込むなら None。"""
+    """このデバイスで、選んだセッションだけを取り込む作業フォルダなら、そのセッション ID の集合。すべて取り込むなら None。"""
     pick = cfg.get("pull", {})
     return set(pick[key]) if key in pick else None
 
@@ -2419,8 +2419,8 @@ def home_relative(path, home=None):
 
 
 def suggest_root(cfg, key):
-    """まだリンクしていないセクションを取り込むときの、このデバイスでのフォルダの候補。
-    ほかのデバイスと同じホームからの相対位置を優先し、そこに同じセクションの git があればそれを選ぶ。"""
+    """まだリンクしていない作業フォルダを取り込むときの、このデバイスでのフォルダの候補。
+    ほかのデバイスと同じホームからの相対位置を優先し、そこに同じ作業フォルダの git があればそれを選ぶ。"""
     cands = []
     for _dev, v in sorted(project_devices(cfg, key).items()):
         rel = home_relative(v["path"], v.get("home"))
@@ -2448,7 +2448,7 @@ def project_mode(opts, key, known):
 
 
 def project_list(cfg):
-    """このデバイスのセクション (まだ共有していないものも)・共有先にある・除外しているセクションをまとめる。"""
+    """このデバイスの作業フォルダ (まだ共有していないものも)・共有先にある・除外している作業フォルダをまとめる。"""
     linked = cfg.get("projects", {})
     opts = store_options(cfg)
     excluded = exclusions(cfg)[0]
@@ -2484,7 +2484,7 @@ def project_list(cfg):
 
 
 def project_root(cfg, key, roots=None):
-    """セクションのこのデバイスでのフォルダ (リンク済み → 画面から渡されたもの → このデバイスのセッションから探す)。"""
+    """作業フォルダのこのデバイスでのフォルダ (リンク済み → 画面から渡されたもの → このデバイスのセッションから探す)。"""
     root = cfg.get("projects", {}).get(key) or (roots or {}).get(key)
     if root and Path(root).is_dir():
         return root
@@ -2525,6 +2525,86 @@ def session_list(cfg, key, root=None):
             "suggest": None if root else suggest_root(cfg, key)}
 
 
+def desktop_dir():
+    """Claude デスクトップアプリのデータのフォルダ (無ければ None)。"""
+    d = os.environ.get("CCSHARE_DESKTOP_DIR")
+    if d:
+        return Path(d)
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA") or home_dir() / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        base = home_dir() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or home_dir() / ".config")
+    d = base / "Claude"
+    return d if d.is_dir() else None
+
+
+def desktop_sections():
+    """デスクトップアプリの左の一覧の「セクション」を読む (読むだけで、書き換えない)。
+    アプリの公開されていない保存形式 (claude_desktop_config.json の preferences."dframe-group-scopes" と
+    claude-code-sessions/*/*/local_*.json) なので、読めなければ空を返す。
+    戻り値: ([{"id", "name"}...], {Claude Code のセッション ID: セクションの id})"""
+    d = desktop_dir()
+    if not d:
+        return [], {}
+    try:
+        prefs = json.loads((d / "claude_desktop_config.json").read_text(encoding="utf-8")).get("preferences") or {}
+    except (OSError, ValueError, AttributeError):
+        return [], {}
+    scopes = prefs.get("dframe-group-scopes")
+    if not isinstance(scopes, dict):
+        return [], {}
+    blocks = [scopes] if "groups" in scopes else [v for v in scopes.values() if isinstance(v, dict)]
+    groups, assigned = [], {}
+    for b in blocks:
+        for g in b.get("groups") or []:
+            if isinstance(g, dict) and g.get("id") and g.get("mode", "code") == "code" and all(x["id"] != g["id"] for x in groups):
+                groups.append({"id": g["id"], "name": str(g.get("name") or g["id"])})
+        for k, v in (b.get("assignments") or {}).items():
+            if isinstance(k, str) and k.startswith("code:") and isinstance(v, str):
+                assigned[k[5:]] = v
+    if not assigned:
+        return groups, {}
+    # アプリのセッション ID (local_...) を Claude Code のセッション ID に直す
+    out = {}
+    for f in (d / "claude-code-sessions").glob("*/*/local_*.json"):
+        try:
+            info = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(info, dict):
+            continue
+        app_id = str(info.get("sessionId") or f.stem)
+        gid = assigned.get(app_id) or assigned.get("local_" + app_id) or assigned.get(f.stem)
+        cli = info.get("cliSessionId")
+        if gid and isinstance(cli, str) and cli:
+            out[cli] = gid
+    return groups, out
+
+
+def section_list(cfg):
+    """デスクトップアプリのセクションごとに、このデバイスのセッションをまとめる (設定画面の「セクションごと」の表示用)。
+    {"found": セクションを読めたか, "sections": [{"id", "name", "sessions": [session_list の行 + "key"]}]}"""
+    groups, owner = desktop_sections()
+    if not groups:
+        return {"found": False, "sections": []}
+    rows = {g["id"]: [] for g in groups}
+    for key, e in local_projects(cfg).items():
+        ids = set(local_sessions(e["root"]))
+        if not ids & set(owner):
+            continue
+        for r in session_list(cfg, key, e["root"])["sessions"]:
+            gid = owner.get(r["id"])
+            if gid in rows:
+                rows[gid].append(dict(r, key=key))
+    out = []
+    for g in groups:
+        ss = sorted(rows[g["id"]], key=lambda r: r["last"], reverse=True)
+        out.append({"id": g["id"], "name": g["name"], "sessions": ss})
+    return {"found": True, "sections": out}
+
+
 def choices_state(cfg):
     opts = store_options(cfg)
     extra = opts.get("extra_items", [])
@@ -2537,8 +2617,8 @@ def apply_changes(cfg, body):
     """{"items": {名前: bool},
         "projects": {キー: "all" (すべてのセッションを共有) / "none" (共有しない)。true/false は除外するかの旧形式},
         "sessions": [{"key", "id", "share": 共有するか}] ("excluded" も可),
-        "roots": {キー: このデバイスでのフォルダ} (まだリンクしていないセクション用、省略可)}
-    新しく共有を始めたセクション・セッションは、このデバイスからすぐに送る。"""
+        "roots": {キー: このデバイスでのフォルダ} (まだリンクしていない作業フォルダ用、省略可)}
+    新しく共有を始めた作業フォルダ・セッションは、このデバイスからすぐに送る。"""
     store_fetch(cfg)
     opts = store_options(cfg)
     roots = body.get("roots") or {}
@@ -2581,7 +2661,7 @@ def apply_changes(cfg, body):
         if share:
             unexclude(key)
             start_sharing(key)
-            msgs.append("セクション {} のすべてのセッションを共有します。".format(key))
+            msgs.append("作業フォルダ {} のすべてのセッションを共有します。".format(key))
         else:
             msgs.append(set_excluded(cfg, opts, key, None, True))
             to_push.pop(key, None)
@@ -2666,10 +2746,12 @@ def apply_changes(cfg, body):
 
 
 def cmd_choices(args):
-    """今の共有の状態を JSON で出す (選択肢を作るため)。--project を付けるとそのセクションのセッションの一覧。"""
+    """今の共有の状態を JSON で出す (選択肢を作るため)。--project を付けるとその作業フォルダのセッションの一覧。"""
     cfg = load_config()
     store_fetch(cfg)
-    if args.project:
+    if args.sections:
+        out = section_list(cfg)
+    elif args.project:
         key = args.project
         if key not in cfg.get("projects", {}) and not project_store(cfg, key).is_dir() and not project_root(cfg, key):
             key, _root = resolve_project(cfg, args.project)
@@ -2729,7 +2811,7 @@ def cmd_auto(args):
         save_config(cfg)
     print("自動同期: {}".format("オン" if cfg.get("auto") else "オフ"))
     if cfg.get("auto"):
-        print("リンク済みのセクションで Claude Code を開くと pull、終了すると push します。")
+        print("リンク済みの作業フォルダで Claude Code を開くと pull、終了すると push します。")
 
 
 def cmd_hook(args):
@@ -2790,14 +2872,14 @@ def main():
     a.add_argument("--ssh-key", help="共有先への SSH 接続に使う秘密鍵 (このデバイスだけの設定)")
     a.add_argument("--ca-cert", help="自己署名の HTTPS サーバ用の CA 証明書 (このデバイスだけの設定)")
     a.set_defaults(fn=cmd_init)
-    a = sp.add_parser("link", help="セクションを登録")
+    a = sp.add_parser("link", help="作業フォルダを登録")
     a.add_argument("path", nargs="?")
-    a.add_argument("--key", help="デバイス間で共通のセクション名 (既定: git remote)")
+    a.add_argument("--key", help="デバイス間で共通の作業フォルダ名 (既定: git remote)")
     a.set_defaults(fn=cmd_link)
     for name, fn in (("push", cmd_push), ("pull", cmd_pull), ("verify", cmd_verify), ("list", cmd_list)):
         a = sp.add_parser(name)
-        a.add_argument("--project", help="対象セクションのフォルダ (既定: カレント)")
-        a.add_argument("--all", action="store_true", help="リンク済みの全セクション")
+        a.add_argument("--project", help="対象作業フォルダ (既定: カレント)")
+        a.add_argument("--all", action="store_true", help="リンク済みの全作業フォルダ")
         if name in ("push", "pull"):
             a.add_argument("--no-settings", action="store_true", help="設定は同期しない")
             a.add_argument("--quiet-hook", action="store_true", help=argparse.SUPPRESS)
@@ -2810,11 +2892,11 @@ def main():
     a.add_argument("name", nargs="?", help="~/.claude 直下の名前 (例: rules) か plans / file-history / mcp")
     a.set_defaults(fn=cmd_items)
     for name in ("exclude", "include"):
-        a = sp.add_parser(name, help="セクション・セッションを同期から外す" if name == "exclude" else "除外を取り消す")
+        a = sp.add_parser(name, help="作業フォルダ・セッションを同期から外す" if name == "exclude" else "除外を取り消す")
         a.add_argument("what", nargs="?", choices=["project", "session"])
         a.add_argument("target", nargs="?", help="project: パスかキー (既定: カレント) / session: セッション ID か先頭の数文字 "
-                       "(既定: このセクションで最後に更新したセッション = 今のセッション)")
-        a.add_argument("--project", help="session のときの対象セクションのフォルダ (既定: カレント)")
+                       "(既定: この作業フォルダで最後に更新したセッション = 今のセッション)")
+        a.add_argument("--project", help="session のときの対象作業フォルダ (既定: カレント)")
         a.set_defaults(fn=cmd_exclude)
     a = sp.add_parser("secrets", help="秘密情報の扱い (mask / warn / block)")
     a.add_argument("mode", nargs="?", choices=["mask", "warn", "block"])
@@ -2829,12 +2911,13 @@ def main():
     a.add_argument("--dry-run", action="store_true", help="対象を表示するだけ")
     a.set_defaults(fn=cmd_prune)
     a = sp.add_parser("choices", help="共有の状態を JSON で出す (/session-share:choose 用)")
-    a.add_argument("--project", help="このセクション (キーかパス) のセッションを一覧する")
+    a.add_argument("--project", help="この作業フォルダ (キーかパス) のセッションを一覧する")
     a.add_argument("--limit", type=int, default=40, help="セッションをいくつまで出すか (新しい順)")
+    a.add_argument("--sections", action="store_true", help="デスクトップアプリのセクションごとに、このデバイスのセッションをまとめる")
     a.set_defaults(fn=cmd_choices)
     a = sp.add_parser("shared", help="このセッションを共有しているかを JSON で出す (設定画面の印用)")
     a.add_argument("--session", help="セッション ID")
-    a.add_argument("--project", help="セクションのフォルダ (既定: カレント)")
+    a.add_argument("--project", help="作業フォルダ (既定: カレント)")
     a.set_defaults(fn=cmd_shared)
     a = sp.add_parser("apply", help="選んだ変更をまとめて反映する (/session-share:choose 用)")
     a.add_argument("changes", nargs="?", help='JSON。省略か - で標準入力')

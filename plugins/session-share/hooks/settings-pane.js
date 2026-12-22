@@ -1,5 +1,5 @@
 // session-share の設定画面 (/session-share-settings)。
-// 共有する項目・セクション (Claude Code のプロジェクト)・セッションを一覧で見て、チェックを付け外しし、「保存」でまとめて反映する。
+// 共有する項目・作業フォルダ (Claude Code のプロジェクト)・セッションを一覧で見て、チェックを付け外しし、「保存」でまとめて反映する。
 // 読み書きは scripts/ccshare.py の choices (状態を JSON で出す) と apply (変更を反映) に任せる。
 
 const PANE = 'session-share-settings'
@@ -15,10 +15,12 @@ let status = null // { kind: 'ok' | 'error' | 'info', lines: [...] }
 // pull: キー -> { root, all, sessions: { ID: true } } (このデバイスに取り込む)
 const EMPTY = () => ({ items: {}, projects: {}, sessions: {}, pull: {} })
 let pending = EMPTY()
-let sessions = {} // セクションのキー -> { total, sessions: [...] } / 'loading' / { error }
+let sessions = {} // 作業フォルダのキー -> { total, sessions: [...] } / 'loading' / { error }
 let filter = '' // セッションの題名で絞り込む
-const expanded = { share: new Set(), pull: new Set() } // 開いているセクション
-let shown = {} // セクションのキー -> 並べるセッションの数 (「さらに表示」で増える)
+const expanded = { share: new Set(), pull: new Set(), section: new Set() } // 開いている作業フォルダ・セクション
+let groupBy = 'folder' // 共有タブのまとめ方: folder (作業フォルダごと) | section (デスクトップアプリのセクションごと)
+let sectionData // choices --sections の結果 / 'loading' / { error }
+let shown = {} // 作業フォルダのキー -> 並べるセッションの数 (「さらに表示」で増える)
 let python = null // 動いた Python の呼び方
 let sessionCwd = null // このセッションのフォルダ
 let badge = null // このセッションを共有しているか (ccshare shared の結果)。入力欄の上の帯に出す
@@ -75,7 +77,8 @@ async function load($) {
     if (r.exitCode !== 0) throw new Error(errorText(r))
     data = JSON.parse(r.stdout)
     sessions = {}
-    // 今のセッションのセクションは、はじめから開いておく
+    sectionData = undefined
+    // 今のセッションの作業フォルダは、はじめから開いておく
     for (const p of data.projects) {
       if (p.root && sessionCwd && (sessionCwd === p.root || sessionCwd.startsWith(p.root + '/') || sessionCwd.startsWith(p.root + '\\'))) expanded.share.add(p.key)
     }
@@ -126,6 +129,19 @@ async function loadSessions($, key) {
   $.ui.invalidate('ui.render')
 }
 
+async function loadSections($) {
+  sectionData = 'loading'
+  $.ui.invalidate('ui.render')
+  try {
+    const r = await ccshare($, ['choices', '--sections'])
+    if (r.exitCode !== 0) throw new Error(errorText(r))
+    sectionData = JSON.parse(r.stdout)
+  } catch (err) {
+    sectionData = { error: String(err.message || err) }
+  }
+  $.ui.invalidate('ui.render')
+}
+
 async function save($) {
   if (busy || changeCount() === 0) return
   busy = true
@@ -135,7 +151,7 @@ async function save($) {
     const [key, id] = k.split('\n')
     return { key, id, share: v }
   })
-  // まだリンクしていないセクションは、このデバイスでのフォルダも渡す
+  // まだリンクしていない作業フォルダは、このデバイスでの取り込み先も渡す
   const roots = {}
   for (const key of [...Object.keys(pending.projects), ...sessionChanges.map((c) => c.key)]) {
     const p = project(key)
@@ -150,7 +166,7 @@ async function save($) {
   })
   const body = { items: pending.items, projects: pending.projects, sessions: sessionChanges, roots, pull }
   try {
-    // 新しく共有したセクションはその場で送るので、時間がかかることがある
+    // 新しく共有した作業フォルダはその場で送るので、時間がかかることがある
     const r = await ccshare($, ['apply', '-'], JSON.stringify(body), 600000)
     if (r.exitCode !== 0) throw new Error(errorText(r))
     pending = EMPTY()
@@ -198,14 +214,14 @@ function project(key) {
   return data ? data.projects.find((p) => p.key === key) : undefined
 }
 
-// 保存前の変更も含めた、セクションの共有のしかた: all / some / none
+// 保存前の変更も含めた、作業フォルダの共有のしかた: all / some / none
 function projectMode(p) {
   const m = pending.projects[p.key] || p.mode
   if (m === 'none' && Object.entries(pending.sessions).some(([k, v]) => v && k.startsWith(p.key + '\n'))) return 'some'
   return m
 }
 
-// セッションを個別に切り替える前の状態 (セクションの切り替えを反映したもの)
+// セッションを個別に切り替える前の状態 (作業フォルダの切り替えを反映したもの)
 function sessionBase(p, s) {
   const m = pending.projects[p.key] || p.mode
   if (m === 'all') return !s.excluded
@@ -235,7 +251,7 @@ export function register(on) {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'session-share-settings',
-      description: 'session-share: 共有するセクション・セッションや、取り込むセッションを選ぶ設定画面を開く',
+      description: 'session-share: 共有する作業フォルダ・セッションや、取り込むセッションを選ぶ設定画面を開く',
     })
     const r = await next(e)
     sessionCwd = (r && r.cwd) || e.cwd || null
@@ -319,7 +335,7 @@ export function register(on) {
       Input({
         key: 'filter',
         label: '絞り込み',
-        placeholder: '開いたセクションのセッションを、題名や ID の一部で絞り込む',
+        placeholder: '開いた' + (tab === 'share' && groupBy === 'section' ? 'セクション' : '作業フォルダ') + 'のセッションを、題名や ID の一部で絞り込む',
         value: filter,
         onInput: (value) => {
           filter = value
@@ -330,7 +346,7 @@ export function register(on) {
           redraw()
         },
       })
-    // 開いたセクションのセッションを並べる (rowFn で 1 行を作る、keep で並べるものを選ぶ)
+    // 開いた作業フォルダのセッションを並べる (rowFn で 1 行を作る、keep で並べるものを選ぶ)
     const sessionRows = (key, rowFn, keep = () => true) => {
       const list = sessions[key]
       if (list === undefined) void loadSessions($, key)
@@ -365,6 +381,61 @@ export function register(on) {
       }
     }
 
+    // 共有タブのセッションの 1 行 (作業フォルダごと・セクションごとの両方で使う)
+    const shareSessionRow = (p, x, extra = '') => {
+      const k = x.key ? x.key + '\n' + x.id : p.key + '\n' + x.id
+      const base = p ? sessionBase(p, x) : x.on
+      const cur = k in pending.sessions ? pending.sessions[k] : base
+      const where2 = [x.local ? 'このデバイス' : '', x.shared ? '共有先' : ''].filter(Boolean).join('・')
+      return Button({
+        key: 'session-' + x.id,
+        plain: true,
+        onPress: () => {
+          setPending('sessions', k, !cur, base)
+          redraw()
+        },
+        children: [
+          INDENT + mark(cur) + (x.title || '(題名なし)'),
+          Text({ dimColor: true, children: ['  ' + [x.last || '—', extra, x.id.slice(0, 8), where2, x.size].filter(Boolean).join(' · ')] }),
+          ...changedTag(k in pending.sessions),
+        ],
+      })
+    }
+    // セッションを今の (保存前の変更も含めた) 共有の有無にする
+    const sessionOn = (x) => {
+      const k = x.key + '\n' + x.id
+      if (k in pending.sessions) return pending.sessions[k]
+      const p = project(x.key)
+      return p ? sessionBase(p, x) : x.on
+    }
+    const groupByButtons = () =>
+      Box({
+        flexDirection: 'column',
+        children: [Text({ bold: true, children: ['まとめ方'] }), groupByRow()],
+      })
+    const groupByRow = () =>
+      Box({
+        flexDirection: 'row',
+        columnGap: 2,
+        children: [
+          ...[
+            ['folder', '作業フォルダごと', '4'],
+            ['section', 'セクションごと', '5'],
+          ].map(([id, label, hotkey]) =>
+            Button({
+              key: 'group-' + id,
+              hotkey,
+              plain: true,
+              onPress: () => {
+                groupBy = id
+                redraw()
+              },
+              children: [(groupBy === id ? '(•) ' : '( ) ') + label],
+            }),
+          ),
+        ],
+      })
+
     const rows = []
     if (term && !e.props.isFocused) {
       rows.push(Text({ dimColor: true, children: ['Ctrl+X → Tab でこの画面を操作 (入力欄の上の帯に移ったら、もう一度 Ctrl+X → Tab)。Tab で移動、Enter で切り替え、Esc で入力欄に戻る'] }))
@@ -390,10 +461,77 @@ export function register(on) {
         )
       }
       rows.push(Text({ dimColor: true, children: ['常に共有: ' + data.always_shared.join(', ')] }))
+    } else if (tab === 'share' && groupBy === 'section') {
+      rows.push(groupByButtons())
+      rows.push(Text({ dimColor: true, children: ['Claude デスクトップアプリの左の一覧のセクションごとに、このデバイスのセッションが並びます (セクションの中身はアプリで変えてください。ここでは読むだけです)。セクションにチェックを付けると、その中のセッションをすべて共有します。セクションに入っていないセッションは「作業フォルダごと」で選べます。'] }))
+      if (sectionData === undefined) void loadSections($)
+      if (sectionData === undefined || sectionData === 'loading') {
+        rows.push(Progress({ label: 'セクションを読み込んでいます…' }))
+      } else if (sectionData.error) {
+        rows.push(Text({ color: 'error', children: ['セクションを読み込めませんでした: ' + sectionData.error] }))
+      } else if (!sectionData.found) {
+        rows.push(Text({ children: ['このデバイスでは Claude デスクトップアプリのセクションが見つかりません。アプリで作ったセクションがあるのに出ない場合は、アプリの保存のしかたが変わった可能性があります。「作業フォルダごと」で選んでください。'] }))
+      } else {
+        rows.push(filterInput())
+        const q = filter.trim().toLowerCase()
+        for (const g of sectionData.sections) {
+          const list = g.sessions.filter((x) => !q || (x.title || '').toLowerCase().includes(q) || x.id.includes(q))
+          const ons = g.sessions.filter(sessionOn).length
+          const m = !g.sessions.length || ons === 0 ? 'none' : ons === g.sessions.length ? 'all' : 'some'
+          const open = expanded.section.has(g.id)
+          rows.push(
+            Box({
+              flexDirection: 'row',
+              columnGap: 1,
+              children: [
+                foldButton('section', g.id, open),
+                Button({
+                  key: 'section-' + g.id,
+                  plain: true,
+                  onPress: () => {
+                    const want = m !== 'all'
+                    for (const x of g.sessions) {
+                      const p = project(x.key)
+                      setPending('sessions', x.key + '\n' + x.id, want, p ? sessionBase(p, x) : x.on)
+                    }
+                    redraw()
+                  },
+                  children: [
+                    modeMark(m) + g.name,
+                    Text({ dimColor: true, children: ['  このデバイスのセッション ' + g.sessions.length + ' 件 · 共有 ' + ons + ' 件'] }),
+                  ],
+                }),
+              ],
+            }),
+          )
+          if (!open) continue
+          if (!list.length) {
+            rows.push(Text({ dimColor: true, children: [INDENT + (q ? '当てはまるセッションはありません。' : 'このデバイスのセッションはありません。')] }))
+            continue
+          }
+          const sk = 'section:' + g.id
+          const limit = shown[sk] || PAGE
+          for (const x of list.slice(0, limit)) rows.push(shareSessionRow(project(x.key), x, '作業フォルダ ' + shortKey(x.key)))
+          if (list.length > limit) {
+            rows.push(
+              Button({
+                key: 'more-' + sk,
+                plain: true,
+                label: INDENT + 'さらに表示 (残り ' + (list.length - limit) + ' 件)',
+                onPress: () => {
+                  shown[sk] = limit + PAGE * 2
+                  redraw()
+                },
+              }),
+            )
+          }
+        }
+      }
     } else if (tab === 'share') {
-      rows.push(Text({ dimColor: true, children: ['このデバイスで Claude Code を使ったセクション (作業フォルダごとのまとまり) が並びます (まだ共有していないものも)。▸ で開くと、そのセクションのセッションが並びます。セクションにチェックを付けるとすべてのセッションを、セッションに個別にチェックを付けるとそのセッションだけを共有します。新しく共有したものは保存した時にこのデバイスから送ります。チェックを外すと共有先から削除します (手元のセッションは残ります)。'] }))
+      rows.push(groupByButtons())
+      rows.push(Text({ dimColor: true, children: ['このデバイスで Claude Code を使った作業フォルダが並びます (まだ共有していないものも)。▸ で開くと、その作業フォルダのセッションが並びます。作業フォルダにチェックを付けるとすべてのセッションを、セッションに個別にチェックを付けるとそのセッションだけを共有します。新しく共有したものは保存した時にこのデバイスから送ります。チェックを外すと共有先から削除します (手元のセッションは残ります)。'] }))
       if (!data.projects.length) {
-        rows.push(Text({ children: ['このデバイスで Claude Code を使ったセクションが見つかりません。'] }))
+        rows.push(Text({ children: ['このデバイスで Claude Code を使った作業フォルダが見つかりません。'] }))
       } else {
         rows.push(filterInput())
       }
@@ -424,31 +562,13 @@ export function register(on) {
           }),
         )
         if (!open) continue
-        sessionRows(p.key, (x) => {
-          const k = p.key + '\n' + x.id
-          const base = sessionBase(p, x)
-          const cur = k in pending.sessions ? pending.sessions[k] : base
-          const where2 = [x.local ? 'このデバイス' : '', x.shared ? '共有先' : ''].filter(Boolean).join('・')
-          return Button({
-            key: 'session-' + x.id,
-            plain: true,
-            onPress: () => {
-              setPending('sessions', k, !cur, base)
-              redraw()
-            },
-            children: [
-              INDENT + mark(cur) + (x.title || '(題名なし)'),
-              Text({ dimColor: true, children: ['  ' + [x.last || '—', x.id.slice(0, 8), where2, x.size].filter(Boolean).join(' · ')] }),
-              ...changedTag(k in pending.sessions),
-            ],
-          })
-        })
+        sessionRows(p.key, (x) => shareSessionRow(p, x))
       }
     } else if (tab === 'pull') {
       const stored = data.projects.filter((p) => Object.keys(p.devices || {}).length)
-      rows.push(Text({ dimColor: true, children: ['共有先にあるセクションとセッションを、このデバイスに取り込みます。▸ で開くと、各デバイスでのフォルダとセッションが並びます。取り込み済みのセッションは pull のたびに更新し、まだ取り込んでいないセッションはチェックを付けたものだけを取り込みます。セクションにチェックを付けると、新しいセッションもすべて自動で取り込みます。'] }))
+      rows.push(Text({ dimColor: true, children: ['共有先にある作業フォルダとセッションを、このデバイスに取り込みます。▸ で開くと、各デバイスでの場所とセッションが並びます。取り込み済みのセッションは pull のたびに更新し、まだ取り込んでいないセッションはチェックを付けたものだけを取り込みます。作業フォルダにチェックを付けると、新しいセッションもすべて自動で取り込みます。'] }))
       if (!stored.length) {
-        rows.push(Text({ children: ['共有先にセクションがありません。ほかのデバイスで共有すると、ここに並びます。'] }))
+        rows.push(Text({ children: ['共有先に作業フォルダがありません。ほかのデバイスで共有すると、ここに並びます。'] }))
       } else {
         rows.push(filterInput())
       }
@@ -485,13 +605,13 @@ export function register(on) {
           }),
         )
         if (!open) continue
-        for (const [d, path] of Object.entries(p.devices)) rows.push(Text({ dimColor: true, children: [INDENT + d + ' でのフォルダ: ' + path] }))
+        for (const [d, path] of Object.entries(p.devices)) rows.push(Text({ dimColor: true, children: [INDENT + d + ' での場所: ' + path] }))
         if (!linked) {
           const cur = pe && pe.root !== undefined ? pe.root : p.root || p.suggest || ''
           rows.push(
             Input({
               key: 'pull-root-' + p.key,
-              label: INDENT + 'このデバイスでのフォルダ',
+              label: INDENT + 'このデバイスでの取り込み先 (フォルダのパス)',
               placeholder: '取り込み先のフォルダ (無ければ作ります)',
               value: cur,
               onInput: (value) => {
@@ -542,7 +662,7 @@ export function register(on) {
         Box({
           flexDirection: 'row',
           columnGap: 3,
-          children: [tabButton('items', '共有する項目', '1'), tabButton('share', '共有するセクション・セッション', '2'), tabButton('pull', '取り込み', '3')],
+          children: [tabButton('items', '共有する項目', '1'), tabButton('share', '共有する作業フォルダ・セッション', '2'), tabButton('pull', '取り込み', '3')],
         }),
         Box({ flexDirection: 'column', children: rows }),
         ...(busy

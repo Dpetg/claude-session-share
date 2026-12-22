@@ -1,5 +1,5 @@
 ---
-description: session-share の設定状態 (共有先、デバイス名、リンク済みセクション、自動同期)
+description: session-share の設定状態 (共有先、デバイス名、リンク済み作業フォルダ、自動同期)
 allowed-tools: Bash(bash:*)
 disable-model-invocation: true
 ---
