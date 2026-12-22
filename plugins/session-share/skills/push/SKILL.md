@@ -1,5 +1,5 @@
 ---
-description: このデバイスの会話履歴と設定を共有先に送る (作業の終わりに)
+description: このデバイスのセッション履歴と設定を共有先に送る (作業の終わりに)
 argument-hint: "[--all] [--no-settings]"
 allowed-tools: Bash(bash:*)
 disable-model-invocation: true
