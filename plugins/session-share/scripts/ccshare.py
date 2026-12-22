@@ -1410,9 +1410,12 @@ def push_sessions(cfg, state, key, root, report=None, shared=None):
     excluded = excluded_sessions(cfg, key)
     only = only_sessions(cfg, key)
     pushed, conflicts = 0, []
+    names = {}
     for sid, (f, _cwd) in sorted(sessions.items()):
         if sid in excluded or (only is not None and sid not in only and conflict_base(sid) not in only):
             continue
+        if section_name(sid):
+            names[sid] = section_name(sid)
         filt = SecretFilter(mode)
         to_store = store_converter(mapper, filt, slim)
         local = convert_jsonl(read_text(f), to_store)
@@ -1445,7 +1448,38 @@ def push_sessions(cfg, state, key, root, report=None, shared=None):
             pass  # ストアの方が新しい。pull で取り込む
         else:
             conflicts.append(sid)
+    record_sections(cfg, key, names, set(sessions))
     return pushed, conflicts
+
+
+def record_sections(cfg, key, names, local_ids):
+    """このデバイスで、どのセッションがデスクトップアプリのどのセクションに入っているかを共有先に書いておく
+    (取り込む側でセクションの名前を出すため)。デバイスごとに別のファイルにして、ほかのデバイスとぶつからないようにする。"""
+    f = project_store(cfg, key) / "sections" / (safe_key(device_id(cfg)) + ".json")
+    old = load_json(f, {})
+    # このデバイスにもう無いセッションの記録は残す (今あるものは今のセクションで書き直す)
+    keep = {k: v for k, v in old.items() if k not in local_ids} if isinstance(old, dict) else {}
+    new = dict(sorted({**keep, **names}.items()))
+    if new == old:
+        return
+    if new:
+        save_json(f, new)
+    elif f.exists():
+        f.unlink()
+
+
+def stored_sections(cfg, key):
+    """共有先に書かれたセクションの名前: {セッション ID: 名前}。このデバイスの記録を優先する。"""
+    d = project_store(cfg, key) / "sections"
+    out = {}
+    if not d.is_dir():
+        return out
+    mine = safe_key(device_id(cfg)) + ".json"
+    for f in sorted(d.glob("*.json"), key=lambda f: f.name == mine):
+        v = load_json(f, {})
+        if isinstance(v, dict):
+            out.update({k: str(n) for k, n in v.items() if isinstance(n, str) and n})
+    return out
 
 
 def store_options(cfg):
@@ -2477,7 +2511,8 @@ def project_list(cfg):
                     "suggest": None if root or not devs else suggest_root(cfg, key),
                     "mode": project_mode(opts, key, known), "selected": len(opts.get("only", {}).get(key, [])),
                     "excluded": key in excluded, "shared": len(stored_sessions(sd)), "size": human(dir_size(sd)),
-                    "excluded_sessions": len(excluded_sessions(cfg, key))})
+                    "excluded_sessions": len(excluded_sessions(cfg, key)),
+                    "sections": sorted(set(stored_sections(cfg, key).values()))})
     # このデバイスにあるものを先に、共有しているものを先に
     out.sort(key=lambda p: (not p["root"], p["mode"] == "none"))
     return out
@@ -2500,6 +2535,7 @@ def session_list(cfg, key, root=None):
     mode = project_mode(opts, key, key in cfg.get("projects", {}) or project_store(cfg, key).is_dir())
     only = set(opts.get("only", {}).get(key, []))
     pick = pull_pick(cfg, key)
+    names = stored_sections(cfg, key)
     rows = []
     for sid in set(local) | set(stored) | excluded | only:
         lp = local.get(sid, (None,))[0]
@@ -2516,6 +2552,7 @@ def session_list(cfg, key, root=None):
             "on": on,
             "pick": lp is not None or (pick is not None and sid in pick) or (pick is None and key in cfg.get("projects", {})),
             "size": human(lp.stat().st_size if lp else stored_size(sp)) if src else "",
+            "section": (section_name(sid) if lp is not None else None) or names.get(sid),
         })
     rows.sort(key=lambda r: r["last"], reverse=True)
     linked = key in cfg.get("projects", {})
@@ -2581,6 +2618,19 @@ def desktop_sections():
         if gid and isinstance(cli, str) and cli:
             out[cli] = gid
     return groups, out
+
+
+_section_cache = None
+
+
+def section_name(sid):
+    """このデバイスのデスクトップアプリで、セッションが入っているセクションの名前 (無ければ None)。"""
+    global _section_cache
+    if _section_cache is None:
+        groups, owner = desktop_sections()
+        names = {g["id"]: g["name"] for g in groups}
+        _section_cache = {k: names[v] for k, v in owner.items() if v in names}
+    return _section_cache.get(sid) or _section_cache.get(conflict_base(sid) or "")
 
 
 def section_list(cfg):

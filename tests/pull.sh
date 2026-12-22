@@ -20,7 +20,12 @@ PA="$T/A/home/Git/app"; git clone -q "$T/origin" "$PA"; git -C "$PA" remote set-
 NA="$T/A/home/docs/notes"; mkdir -p "$NA"
 conv A "$PA" a1 "one"; conv A "$PA" a2 "two"; conv A "$PA" a3 "three"; conv A "$NA" n1 "note"
 dev A python3 "$S" init --remote "$T/remote.git" --device devA >/dev/null
-dev A python3 "$S" apply '{"projects": {"example.com/me/app": "all", "notes": "all"}}' >/dev/null
+# A のデスクトップアプリでは、a1 と n1 が「事務所」セクション、a2 が「勉強」セクションに入っている (読むだけ)
+export CCSHARE_DESKTOP_DIR="$T/no-desktop"
+DA="$T/A/desktop"; mkdir -p "$DA/claude-code-sessions/acc/org"
+echo '{"preferences": {"dframe-group-scopes": {"acc/org": {"groups": [{"id": "g1", "name": "事務所", "mode": "code"}, {"id": "g2", "name": "勉強", "mode": "code"}], "assignments": {"code:local_u1": "g1", "code:local_u2": "g2", "code:local_u3": "g1"}}}}}' > "$DA/claude_desktop_config.json"
+for x in "u1 a1" "u2 a2" "u3 n1"; do set -- $x; echo '{"sessionId": "local_'$1'", "cliSessionId": "'$2'"}' > "$DA/claude-code-sessions/acc/org/local_$1.json"; done
+CCSHARE_DESKTOP_DIR="$DA" dev A python3 "$S" apply '{"projects": {"example.com/me/app": "all", "notes": "all"}}' >/dev/null
 dev B python3 "$S" init --remote "$T/remote.git" --device devB >/dev/null
 
 # B: 共有先のプロジェクトと、各デバイスのフォルダ・取り込み先の候補が並ぶ
@@ -29,9 +34,11 @@ p = {x["key"]: x for x in s["projects"]}
 a = p["example.com/me/app"]
 assert a["devices"] == {"devA": "'"$PA"'"} and a["root"] is None and a["pull"] is None, a
 assert a["suggest"] == "'"$T/B/home/Git/app"'", a["suggest"]
+assert a["sections"] == ["事務所", "勉強"] and p["notes"]["sections"] == ["事務所"], (a, p["notes"])
 assert p["notes"]["suggest"] == "'"$T/B/home/docs/notes"'", p["notes"]' "共有先の一覧"
 dev B python3 "$S" choices --project example.com/me/app | json '
 assert [r["id"] for r in s["sessions"]] and not any(r["pick"] or r["local"] for r in s["sessions"]), s
+assert {r["id"]: r["section"] for r in s["sessions"]} == {"a1": "事務所", "a2": "勉強", "a3": None}, s["sessions"]
 assert s["suggest"].endswith("/B/home/Git/app"), s' "まだ取り込んでいない会話の一覧"
 
 # B: a2 だけを、候補のフォルダ (まだ無い) に取り込む
