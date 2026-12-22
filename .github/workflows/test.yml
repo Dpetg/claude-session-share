@@ -30,6 +30,7 @@ jobs:
       - run: bash tests/folder.sh
       - run: bash tests/linked.sh
       - run: bash tests/choose.sh
+      - run: bash tests/local.sh
   settings-pane:
     runs-on: ubuntu-latest
     steps:

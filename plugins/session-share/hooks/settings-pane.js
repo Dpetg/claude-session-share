@@ -11,7 +11,7 @@ let data = null // choices の結果
 let loading = false
 let busy = false
 let status = null // { kind: 'ok' | 'error' | 'info', lines: [...] }
-let pending = { items: {}, projects: {}, sessions: {} } // sessions は "キー\nID" -> 除外するか
+let pending = { items: {}, projects: {}, sessions: {} } // projects: キー -> 'all' | 'none'、sessions: "キー\nID" -> 共有するか
 let sessionKey = null // 会話タブで選んでいるプロジェクト
 let sessions = {} // キー -> { total, sessions: [...] } / 'loading' / { error }
 let filter = ''
@@ -48,11 +48,11 @@ async function findPython($, env) {
   throw new Error('Python 3.8 以上が見つかりません。インストールしてから開き直してください。(試したもの: ' + tried.join(' / ') + ')')
 }
 
-async function ccshare($, args, stdin) {
+async function ccshare($, args, stdin, timeoutMs = 180000) {
   const script = $.plugin.root + '/scripts/ccshare.py'
   const env = { PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
   if (!python) python = await findPython($, env)
-  const init = { env, timeoutMs: 180000 }
+  const init = { env, timeoutMs }
   if (stdin !== undefined) init.stdin = stdin
   return await $.process.run([...python, script, ...args], init)
 }
@@ -99,16 +99,20 @@ async function save($) {
   busy = true
   status = { kind: 'info', lines: ['保存しています…'] }
   $.ui.invalidate('ui.render')
-  const body = {
-    items: pending.items,
-    projects: pending.projects,
-    sessions: Object.entries(pending.sessions).map(([k, v]) => {
-      const [key, id] = k.split('\n')
-      return { key, id, excluded: v }
-    }),
+  const sessionChanges = Object.entries(pending.sessions).map(([k, v]) => {
+    const [key, id] = k.split('\n')
+    return { key, id, share: v }
+  })
+  // まだリンクしていないプロジェクトは、このデバイスでのフォルダも渡す
+  const roots = {}
+  for (const key of [...Object.keys(pending.projects), ...sessionChanges.map((c) => c.key)]) {
+    const p = project(key)
+    if (p && p.root) roots[key] = p.root
   }
+  const body = { items: pending.items, projects: pending.projects, sessions: sessionChanges, roots }
   try {
-    const r = await ccshare($, ['apply', '-'], JSON.stringify(body))
+    // 新しく共有したプロジェクトはその場で送るので、時間がかかることがある
+    const r = await ccshare($, ['apply', '-'], JSON.stringify(body), 600000)
     if (r.exitCode !== 0) throw new Error(errorText(r))
     pending = { items: {}, projects: {}, sessions: {} }
     status = { kind: 'ok', lines: ['保存しました。全デバイスに反映されます。', ...r.stdout.trim().split('\n').filter(Boolean)] }
@@ -131,9 +135,33 @@ function changeCount() {
 function removals() {
   return (
     Object.values(pending.items).filter((v) => !v).length +
-    Object.values(pending.projects).filter((v) => v).length +
-    Object.values(pending.sessions).filter((v) => v).length
+    Object.values(pending.projects).filter((v) => v === 'none').length +
+    Object.values(pending.sessions).filter((v) => !v).length
   )
+}
+
+function project(key) {
+  return data ? data.projects.find((p) => p.key === key) : undefined
+}
+
+// 保存前の変更も含めた、プロジェクトの共有のしかた: all / some / none
+function projectMode(p) {
+  const m = pending.projects[p.key] || p.mode
+  if (m === 'none' && Object.entries(pending.sessions).some(([k, v]) => v && k.startsWith(p.key + '\n'))) return 'some'
+  return m
+}
+
+// 会話を個別に切り替える前の状態 (プロジェクトの切り替えを反映したもの)
+function sessionBase(p, s) {
+  const m = pending.projects[p.key] || p.mode
+  if (m === 'all') return !s.excluded
+  if (m === 'some') return s.on
+  return false
+}
+
+function setProject(p, mode) {
+  setPending('projects', p.key, mode, p.mode)
+  for (const k of Object.keys(pending.sessions)) if (k.startsWith(p.key + '\n')) delete pending.sessions[k]
 }
 
 // 元の値に戻したら変更から外す
@@ -171,6 +199,8 @@ export function register(on) {
     const redraw = () => $.ui.invalidate('ui.render')
     const term = e.surface === 'terminal'
     const mark = (yes) => (term ? (yes ? '[x] ' : '[ ] ') : yes ? '☑ ' : '☐ ')
+    const modeMark = (m) => (m === 'some' ? (term ? '[-] ' : '◩ ') : mark(m === 'all'))
+    const MODE_LABEL = { all: 'すべての会話を共有', some: '選んだ会話だけ共有', none: '共有していません' }
     const changedTag = (yes) => (yes ? [Text({ color: 'warning', children: ['  変更'] })] : [])
 
     const tabButton = (name, label, hotkey) =>
@@ -211,33 +241,33 @@ export function register(on) {
       }
       rows.push(Text({ dimColor: true, children: ['常に共有: ' + data.always_shared.join(', ')] }))
     } else if (tab === 'projects') {
-      rows.push(Text({ dimColor: true, children: ['チェックを外したプロジェクトは同期しません。共有先からは削除しますが、各デバイスの手元の会話は残ります。'] }))
+      rows.push(Text({ dimColor: true, children: ['このデバイスのプロジェクトは、まだ共有していないものも並びます。チェックを付けると、すべての会話を共有します (保存した時にこのデバイスから送ります)。一部の会話だけを共有するときは「会話」タブで選んでください。チェックを外すと共有先から削除します。手元の会話は残ります。'] }))
       if (!data.projects.length) {
-        rows.push(Text({ children: ['まだプロジェクトがありません。プロジェクトのフォルダで /session-share:push を一度実行してください。'] }))
+        rows.push(Text({ children: ['このデバイスで Claude Code を使ったプロジェクトが見つかりません。'] }))
       }
       for (const p of data.projects) {
-        const ex = p.key in pending.projects ? pending.projects[p.key] : p.excluded
-        const where = p.root ? p.root : 'このデバイスではリンクしていません'
+        const m = projectMode(p)
+        const where = p.root ? p.root + ' · このデバイスの会話 ' + p.local + ' 件' : 'このデバイスにはありません'
         rows.push(
           Button({
             key: 'project-' + p.key,
             plain: true,
             onPress: () => {
-              setPending('projects', p.key, !ex, p.excluded)
+              setProject(p, m === 'all' ? 'none' : 'all')
               redraw()
             },
             children: [
-              mark(!ex) + p.key,
-              Text({ dimColor: true, children: ['  ' + where + ' · 共有先の会話 ' + p.shared + ' 件 (' + p.size + ')'] }),
+              modeMark(m) + p.key,
+              Text({ dimColor: true, children: ['  ' + MODE_LABEL[m] + ' · ' + where + ' · 共有先 ' + p.shared + ' 件 (' + p.size + ')'] }),
               ...changedTag(p.key in pending.projects),
             ],
           }),
         )
       }
     } else {
-      const choices = data.projects.filter((p) => !(p.key in pending.projects ? pending.projects[p.key] : p.excluded))
+      const choices = data.projects
       if (!choices.length) {
-        rows.push(Text({ children: ['同期しているプロジェクトがありません。'] }))
+        rows.push(Text({ children: ['プロジェクトがありません。'] }))
       } else {
         if (!choices.some((p) => p.key === sessionKey)) sessionKey = choices[0].key
         rows.push(
@@ -245,7 +275,7 @@ export function register(on) {
             key: 'project',
             label: 'プロジェクト',
             value: sessionKey,
-            options: choices.map((p) => ({ value: p.key, label: shortKey(p.key) + (p.root ? '' : ' (このデバイスにはなし)') })),
+            options: choices.map((p) => ({ value: p.key, label: shortKey(p.key) + ' (' + MODE_LABEL[projectMode(p)] + (p.root ? '' : '・このデバイスにはなし') + ')' })),
             onSelect: (value) => {
               sessionKey = value
               page = 0
@@ -278,6 +308,10 @@ export function register(on) {
         } else if (list.error) {
           rows.push(Text({ color: 'error', children: ['会話を読み込めませんでした: ' + list.error] }))
         } else {
+          const p = project(sessionKey)
+          rows.push(Text({ dimColor: true, children: [projectMode(p) === 'all'
+            ? 'このプロジェクトはすべての会話を共有しています。チェックを外した会話は共有しません。'
+            : 'チェックを付けた会話だけを共有します。保存した時にこのデバイスから送ります。'] }))
           const q = filter.trim().toLowerCase()
           const shown = list.sessions.filter((s) => !q || s.title.toLowerCase().includes(q) || s.id.includes(q))
           const pages = Math.max(1, Math.ceil(shown.length / PAGE))
@@ -285,18 +319,19 @@ export function register(on) {
           if (!shown.length) rows.push(Text({ dimColor: true, children: [list.sessions.length ? '当てはまる会話はありません。' : '会話はありません。'] }))
           for (const s of shown.slice(page * PAGE, page * PAGE + PAGE)) {
             const k = sessionKey + '\n' + s.id
-            const ex = k in pending.sessions ? pending.sessions[k] : s.excluded
+            const base = sessionBase(p, s)
+            const cur = k in pending.sessions ? pending.sessions[k] : base
             const where = [s.local ? 'このデバイス' : '', s.shared ? '共有先' : ''].filter(Boolean).join('・')
             rows.push(
               Button({
                 key: 'session-' + s.id,
                 plain: true,
                 onPress: () => {
-                  setPending('sessions', k, !ex, s.excluded)
+                  setPending('sessions', k, !cur, base)
                   redraw()
                 },
                 children: [
-                  mark(!ex) + (s.title || '(題名なし)'),
+                  mark(cur) + (s.title || '(題名なし)'),
                   Text({ dimColor: true, children: ['  ' + [s.last || '—', s.id.slice(0, 8), where, s.size].filter(Boolean).join(' · ')] }),
                   ...changedTag(k in pending.sessions),
                 ],

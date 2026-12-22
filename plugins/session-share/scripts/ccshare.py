@@ -1285,6 +1285,12 @@ def excluded_sessions(cfg, key):
     return exclusions(cfg)[1].get(key, set())
 
 
+def only_sessions(cfg, key):
+    """一部の会話だけを共有しているプロジェクトなら、その会話 ID の集合。すべて共有しているなら None。"""
+    only = store_options(cfg).get("only", {})
+    return set(only[key]) if key in only else None
+
+
 def purge_session(cfg, key, sid):
     """共有先から会話と、それに付随するもの (サブエージェント・プラン・スナップショット) を消す。"""
     pd = project_store(cfg, key)
@@ -1402,9 +1408,10 @@ def push_sessions(cfg, state, key, root, report=None, shared=None):
     slim = slimmer(cfg)
     pruned = pruned_ids(cfg, key)
     excluded = excluded_sessions(cfg, key)
+    only = only_sessions(cfg, key)
     pushed, conflicts = 0, []
     for sid, (f, _cwd) in sorted(sessions.items()):
-        if sid in excluded:
+        if sid in excluded or (only is not None and sid not in only and conflict_base(sid) not in only):
             continue
         filt = SecretFilter(mode)
         to_store = store_converter(mapper, filt, slim)
@@ -2356,10 +2363,45 @@ def tail_time(p):
     return ""
 
 
+def local_projects(cfg):
+    """このデバイスで Claude Code を使ったフォルダを、プロジェクトごとにまとめる。
+    {キー: {"key", "root", "count": 会話の数}}。フォルダが消えているものは除く。"""
+    pdir = claude_dir() / "projects"
+    out = {}
+    seen = {}
+    for d in sorted(pdir.iterdir()) if pdir.is_dir() else []:
+        files = sorted(d.glob("*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True) if d.is_dir() else []
+        cwd = next((c for c in (first_cwd(f) for f in files[:5]) if c), None)
+        if not cwd or not Path(cwd).is_dir():
+            continue
+        key, root = find_project(cfg, cwd)
+        if not key:
+            top = run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, check=False).stdout.strip()
+            root = str(Path(top or cwd).resolve())
+            if root not in seen:
+                seen[root] = (git_remote_key(root) if top else None) or Path(root).name
+            key = seen[root]
+        e = out.setdefault(key, {"key": key, "root": root, "count": 0})
+        e["count"] += len(files)
+    return out
+
+
+def project_mode(opts, key, known):
+    """全デバイス共通の共有のしかた: all (すべての会話) / some (選んだ会話だけ) / none (共有しない)。
+    known: このデバイスでリンク済みか、共有先にあるか"""
+    if key in opts.get("exclude", {}).get("projects", []):
+        return "none"
+    if key in opts.get("only", {}):
+        return "some"
+    return "all" if known else "none"
+
+
 def project_list(cfg):
-    """リンク済み・共有先にある・除外しているプロジェクトをまとめる。"""
+    """このデバイスのプロジェクト (まだ共有していないものも)・共有先にある・除外しているプロジェクトをまとめる。"""
     linked = cfg.get("projects", {})
+    opts = store_options(cfg)
     excluded = exclusions(cfg)[0]
+    local = local_projects(cfg)
     keys = dict.fromkeys(linked)
     pdir = store_path(cfg) / "projects"
     if pdir.is_dir():
@@ -2369,25 +2411,44 @@ def project_list(cfg):
                 keys.setdefault(info["key"])
     for k in sorted(excluded):
         keys.setdefault(k)
+    for k in sorted(local):
+        keys.setdefault(k)
     out = []
     for key in keys:
         sd = project_store(cfg, key) / "sessions"
-        out.append({"key": key, "root": linked.get(key), "excluded": key in excluded,
-                    "shared": len(stored_sessions(sd)), "size": human(dir_size(sd)),
+        known = key in linked or project_store(cfg, key).is_dir()
+        out.append({"key": key, "root": linked.get(key) or local.get(key, {}).get("root"),
+                    "linked": key in linked, "local": local.get(key, {}).get("count", 0),
+                    "mode": project_mode(opts, key, known), "selected": len(opts.get("only", {}).get(key, [])),
+                    "excluded": key in excluded, "shared": len(stored_sessions(sd)), "size": human(dir_size(sd)),
                     "excluded_sessions": len(excluded_sessions(cfg, key))})
+    # このデバイスにあるものを先に、共有しているものを先に
+    out.sort(key=lambda p: (not p["root"], p["mode"] == "none"))
     return out
 
 
-def session_list(cfg, key):
-    root = cfg.get("projects", {}).get(key)
+def project_root(cfg, key, roots=None):
+    """プロジェクトのこのデバイスでのフォルダ (リンク済み → 画面から渡されたもの → このデバイスの会話から探す)。"""
+    root = cfg.get("projects", {}).get(key) or (roots or {}).get(key)
+    if root and Path(root).is_dir():
+        return root
+    return local_projects(cfg).get(key, {}).get("root")
+
+
+def session_list(cfg, key, root=None):
+    root = root or project_root(cfg, key)
     local = local_sessions(root) if root else {}
     stored = stored_sessions(project_store(cfg, key) / "sessions")
     excluded = excluded_sessions(cfg, key)
+    opts = store_options(cfg)
+    mode = project_mode(opts, key, key in cfg.get("projects", {}) or project_store(cfg, key).is_dir())
+    only = set(opts.get("only", {}).get(key, []))
     rows = []
-    for sid in set(local) | set(stored) | excluded:
+    for sid in set(local) | set(stored) | excluded | only:
         lp = local.get(sid, (None,))[0]
         sp = stored.get(sid)
         src = lp or sp
+        on = (sid not in excluded) if mode == "all" else (sid in only or conflict_base(sid) in only) if mode == "some" else False
         rows.append({
             "id": sid,
             "title": quick_title(src) if src else "",
@@ -2395,10 +2456,11 @@ def session_list(cfg, key):
             "local": lp is not None,
             "shared": sp is not None,
             "excluded": sid in excluded,
+            "on": on,
             "size": human(lp.stat().st_size if lp else stored_size(sp)) if src else "",
         })
     rows.sort(key=lambda r: r["last"], reverse=True)
-    return {"key": key, "root": root, "sessions": rows}
+    return {"key": key, "root": root, "mode": mode, "sessions": rows}
 
 
 def choices_state(cfg):
@@ -2410,28 +2472,94 @@ def choices_state(cfg):
 
 
 def apply_changes(cfg, body):
-    """{"items": {名前: bool}, "projects": {キー: 除外するか}, "sessions": [{"key", "id", "excluded"}]}"""
+    """{"items": {名前: bool},
+        "projects": {キー: "all" (すべての会話を共有) / "none" (共有しない)。true/false は除外するかの旧形式},
+        "sessions": [{"key", "id", "share": 共有するか}] ("excluded" も可),
+        "roots": {キー: このデバイスでのフォルダ} (まだリンクしていないプロジェクト用、省略可)}
+    新しく共有を始めたプロジェクト・会話は、このデバイスからすぐに送る。"""
     store_fetch(cfg)
     opts = store_options(cfg)
+    roots = body.get("roots") or {}
     # 途中で失敗して一部だけ反映されないよう、先に確かめる
     for name, on in (body.get("items") or {}).items():
         if on:
             set_item(cfg, json.loads(json.dumps(opts)), name, True)  # 名前の確認だけ (オンにするだけなら何も消さない)
         elif name in CONFIG_ITEMS:
             raise RuntimeError("{} は既定の共有項目なので外せません。".format(name))
+    for s in body.get("sessions") or []:
+        if not s.get("id") or not s.get("key"):
+            raise RuntimeError("会話の ID がありません: {}".format(s))
     msgs = []
+    to_push = {}
+    only = opts.setdefault("only", {})
+
+    def known(key):
+        return key in cfg.get("projects", {}) or project_store(cfg, key).is_dir()
+
+    def start_sharing(key):
+        """このデバイスのフォルダをリンクして、保存のあとで送る。"""
+        root = project_root(cfg, key, roots)
+        if not root:
+            return
+        if key not in cfg.get("projects", {}):
+            link_project(cfg, root, key, quiet=True)
+            msgs.append("このデバイスの {} をリンクしました。".format(root))
+        to_push[key] = root
+
+    def unexclude(key):
+        cur = opts.get("exclude", {}).get("projects", [])
+        if key in cur:
+            msgs.append(set_excluded(cfg, opts, key, None, False))
+
     for name, on in (body.get("items") or {}).items():
         msgs.append(set_item(cfg, opts, name, bool(on)))
-    for key, ex in (body.get("projects") or {}).items():
-        msgs.append(set_excluded(cfg, opts, key, None, bool(ex)))
+    for key, v in (body.get("projects") or {}).items():
+        share = v == "all" if isinstance(v, str) else not v
+        only.pop(key, None)
+        if share:
+            unexclude(key)
+            start_sharing(key)
+            msgs.append("プロジェクト {} のすべての会話を共有します。".format(key))
+        else:
+            msgs.append(set_excluded(cfg, opts, key, None, True))
+            to_push.pop(key, None)
     for s in body.get("sessions") or []:
-        root = cfg.get("projects", {}).get(s["key"])
-        if not s.get("id"):
-            raise RuntimeError("会話の ID がありません: {}".format(s))
-        sid = resolve_session(cfg, s["key"], root, s["id"])
-        msgs.append(set_excluded(cfg, opts, s["key"], sid, bool(s.get("excluded")), root=root))
+        key = s["key"]
+        share = bool(s["share"]) if "share" in s else not s.get("excluded")
+        root = project_root(cfg, key, roots)
+        sid = resolve_session(cfg, key, root, s["id"])
+        mode = project_mode(opts, key, known(key))
+        if mode == "all":
+            msgs.append(set_excluded(cfg, opts, key, sid, not share, root=root))
+            if share:
+                start_sharing(key)
+        elif share:
+            if mode == "none":
+                unexclude(key)
+                only[key] = []
+            only[key] = sorted(set(only[key]) | {sid})
+            ex = opts.get("exclude", {}).get("sessions", {})
+            if sid in ex.get(key, []):
+                set_excluded(cfg, opts, key, sid, False)
+            msgs.append("共有します: 会話 {}".format(sid))
+            start_sharing(key)
+        elif mode == "some" and sid in only[key]:
+            only[key] = sorted(set(only[key]) - {sid})
+            purge_session(cfg, key, sid)
+            msgs.append("共有をやめました: 会話 {}。共有先からは削除しました。手元のデータはそのままです。".format(sid))
+            if not only[key]:
+                del only[key]
+                msgs.append(set_excluded(cfg, opts, key, None, True))
+                to_push.pop(key, None)
+    if not only:
+        del opts["only"]
     if msgs:
         save_json(store_path(cfg) / "ccshare.json", opts)
+        if to_push:
+            state = load_state()
+            for key, root in to_push.items():
+                msgs.extend(push_project(cfg, state, key, root))
+            save_state(state)
         store_commit(cfg, "ccshare: settings from {}".format(device_id(cfg)))
     return msgs
 
@@ -2442,7 +2570,7 @@ def cmd_choices(args):
     store_fetch(cfg)
     if args.project:
         key = args.project
-        if key not in cfg.get("projects", {}) and not project_store(cfg, key).is_dir():
+        if key not in cfg.get("projects", {}) and not project_store(cfg, key).is_dir() and not project_root(cfg, key):
             key, _root = resolve_project(cfg, args.project)
         out = session_list(cfg, key)
         out["total"] = len(out["sessions"])
