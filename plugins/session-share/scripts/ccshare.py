@@ -632,7 +632,7 @@ def link_project(cfg, path, key=None, quiet=False):
     pj = store_path(cfg) / "projects" / safe_key(key) / "project.json"
     info = load_json(pj, {"key": key, "devices": {}})
     info["key"] = key
-    info.setdefault("devices", {})[device_id(cfg)] = {"path": path, "os": os_name()}
+    info.setdefault("devices", {})[device_id(cfg)] = {"path": path, "os": os_name(), "home": str(home_dir().resolve())}
     save_json(pj, info)
     if not quiet:
         print("リンク: {} -> {}".format(key, path))
@@ -1597,9 +1597,13 @@ def pull_sessions(cfg, state, key, root, skip=()):
     to_store = store_converter(mapper, SecretFilter(secret_mode(cfg)), slimmer(cfg))
     to_local = lambda o: mapper.walk(o, mapper.to_local)
     skip = set(skip) | excluded_sessions(cfg, key)
+    # このデバイスで「選んだ会話だけ取り込む」プロジェクト: 取り込み済みの会話の更新と、選んだ会話だけ
+    pick = pull_pick(cfg, key)
+    if pick is not None:
+        skip |= {sid for sid in stored_sessions(st) if sid not in have and sid not in pick}
     pulled, forks = 0, []
     for sid, src in conflict_copies(st):
-        if sid in skip:
+        if sid in skip or (pick is not None and sid not in have and sid not in pick):
             continue
         # クラウドドライブが両方の版を残した: 会話の競合と同じく、別セッションとして取り込む
         stored = read_stored(src)
@@ -2386,6 +2390,53 @@ def local_projects(cfg):
     return out
 
 
+def pull_pick(cfg, key):
+    """このデバイスで、選んだ会話だけを取り込むプロジェクトなら、その会話 ID の集合。すべて取り込むなら None。"""
+    pick = cfg.get("pull", {})
+    return set(pick[key]) if key in pick else None
+
+
+def project_devices(cfg, key):
+    """各デバイスでのフォルダ: {デバイス名: {"path", "os"}} (push / link のたびに共有先の project.json に記録される)"""
+    info = load_json(project_store(cfg, key) / "project.json", {})
+    devs = info.get("devices", {}) if isinstance(info, dict) else {}
+    return {d: v for d, v in devs.items() if isinstance(v, dict) and v.get("path")}
+
+
+def home_relative(path, home=None):
+    """別のデバイスのフォルダを、ホームからの相対パスの部品にする。ホームの外なら最後の名前だけ。
+    例: C:\\Users\\me\\Git\\app -> [Git, app]、/Users/me/work/app -> [work, app]、/srv/app -> [app]"""
+    split = lambda p: [x for x in re.split(r"[\\/]+", str(p)) if x]
+    parts = split(path)
+    if home:
+        h = split(home)
+        if len(parts) > len(h) and [x.lower() for x in parts[:len(h)]] == [x.lower() for x in h]:
+            return parts[len(h):]
+    for i, x in enumerate(parts[:-2]):
+        if x.lower() in ("users", "home"):
+            return parts[i + 2:]
+    return parts[-1:]
+
+
+def suggest_root(cfg, key):
+    """まだリンクしていないプロジェクトを取り込むときの、このデバイスでのフォルダの候補。
+    ほかのデバイスと同じホームからの相対位置を優先し、そこに同じプロジェクトの git があればそれを選ぶ。"""
+    cands = []
+    for _dev, v in sorted(project_devices(cfg, key).items()):
+        rel = home_relative(v["path"], v.get("home"))
+        if rel:
+            c = home_dir().joinpath(*rel)
+            if c not in cands:
+                cands.append(c)
+    for c in cands:
+        if c.is_dir() and git_remote_key(str(c)) == key:
+            return str(c)
+    for c in cands:
+        if not c.exists() or (c.is_dir() and not find_project(cfg, c)[0]):
+            return str(c)
+    return str(home_dir() / (key.rstrip("/").split("/")[-1] or safe_key(key)))
+
+
 def project_mode(opts, key, known):
     """全デバイス共通の共有のしかた: all (すべての会話) / some (選んだ会話だけ) / none (共有しない)。
     known: このデバイスでリンク済みか、共有先にあるか"""
@@ -2417,8 +2468,13 @@ def project_list(cfg):
     for key in keys:
         sd = project_store(cfg, key) / "sessions"
         known = key in linked or project_store(cfg, key).is_dir()
-        out.append({"key": key, "root": linked.get(key) or local.get(key, {}).get("root"),
+        root = linked.get(key) or local.get(key, {}).get("root")
+        devs = project_devices(cfg, key)
+        out.append({"key": key, "root": root,
                     "linked": key in linked, "local": local.get(key, {}).get("count", 0),
+                    "devices": {d: v["path"] for d, v in devs.items()},
+                    "pull": None if key not in linked else ("selected" if key in cfg.get("pull", {}) else "all"),
+                    "suggest": None if root or not devs else suggest_root(cfg, key),
                     "mode": project_mode(opts, key, known), "selected": len(opts.get("only", {}).get(key, [])),
                     "excluded": key in excluded, "shared": len(stored_sessions(sd)), "size": human(dir_size(sd)),
                     "excluded_sessions": len(excluded_sessions(cfg, key))})
@@ -2443,6 +2499,7 @@ def session_list(cfg, key, root=None):
     opts = store_options(cfg)
     mode = project_mode(opts, key, key in cfg.get("projects", {}) or project_store(cfg, key).is_dir())
     only = set(opts.get("only", {}).get(key, []))
+    pick = pull_pick(cfg, key)
     rows = []
     for sid in set(local) | set(stored) | excluded | only:
         lp = local.get(sid, (None,))[0]
@@ -2457,10 +2514,15 @@ def session_list(cfg, key, root=None):
             "shared": sp is not None,
             "excluded": sid in excluded,
             "on": on,
+            "pick": lp is not None or (pick is not None and sid in pick) or (pick is None and key in cfg.get("projects", {})),
             "size": human(lp.stat().st_size if lp else stored_size(sp)) if src else "",
         })
     rows.sort(key=lambda r: r["last"], reverse=True)
-    return {"key": key, "root": root, "mode": mode, "sessions": rows}
+    linked = key in cfg.get("projects", {})
+    return {"key": key, "root": root, "mode": mode, "sessions": rows,
+            "pull": None if not linked else ("selected" if pick is not None else "all"),
+            "devices": {d: v["path"] for d, v in project_devices(cfg, key).items()},
+            "suggest": None if root else suggest_root(cfg, key)}
 
 
 def choices_state(cfg):
@@ -2553,6 +2615,45 @@ def apply_changes(cfg, body):
                 to_push.pop(key, None)
     if not only:
         del opts["only"]
+    to_pull = {}
+    for pr in body.get("pull") or []:
+        key = pr["key"]
+        root = cfg.get("projects", {}).get(key)
+        new_link = not root
+        if not root:
+            want = pr.get("root") or suggest_root(cfg, key)
+            path = Path(want).expanduser()
+            if not path.is_absolute():
+                raise RuntimeError("取り込み先のフォルダは絶対パスで指定してください: {}".format(want))
+            other, _r = find_project(cfg, path)
+            if other and other != key:
+                raise RuntimeError("{} はすでに {} のフォルダとしてリンクしています。".format(path, other))
+            if not path.exists():
+                path.mkdir(parents=True)
+                msgs.append("フォルダを作りました: {}".format(path))
+            link_project(cfg, str(path), key, quiet=True)
+            root = cfg["projects"][key]
+            msgs.append("{} を {} に取り込みます。".format(key, root))
+        # all: true = 新しい会話もすべて取り込む / false = 選んだ会話だけ。省略時は、今回リンクしたなら選んだ会話だけ、
+        # もともとリンクしていたなら今のまま
+        pulls = cfg.setdefault("pull", {})
+        mode = pr.get("all")
+        if mode is None:
+            mode = key not in pulls and not new_link
+        if mode:
+            pulls.pop(key, None)
+        else:
+            pulls[key] = sorted(set(pulls.get(key, [])) | set(pr.get("sessions") or []))
+        if not pulls:
+            cfg.pop("pull", None)
+        save_config(cfg)
+        to_pull[key] = root
+    if to_pull:
+        state = load_state()
+        for key, root in to_pull.items():
+            lines, _n = pull_project(cfg, state, key, root)
+            msgs.extend(lines)
+        save_state(state)
     if msgs:
         save_json(store_path(cfg) / "ccshare.json", opts)
         if to_push:

@@ -3,7 +3,7 @@ import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "plugins/session-share/scripts"))
 import os, tempfile
 import ccshare
-from ccshare import PathMapper, encode_project_dir, normalize_remote, SecretFilter, conflict_base, cloud_drives, write_text
+from ccshare import PathMapper, encode_project_dir, normalize_remote, SecretFilter, conflict_base, cloud_drives, write_text, home_relative
 
 win = PathMapper(r"C:\Users\shota\src\demo", r"C:\Users\shota", windows=True)
 lin = PathMapper("/home/shota/work/demo", "/home/shota", windows=False)
@@ -69,4 +69,10 @@ with tempfile.TemporaryDirectory() as h:
     f = os.path.join(h, "Dropbox", "a", "x.jsonl")
     write_text(f, "one\n"); write_text(f, "two\n")
     assert open(f).read() == "two\n" and os.listdir(os.path.dirname(f)) == ["x.jsonl"]
+# 別のデバイスのフォルダを、ホームからの相対位置にする (取り込み先の候補)
+assert home_relative("C:\\Users\\skfcs\\Git\\KojinJigyo", "C:\\Users\\skfcs") == ["Git", "KojinJigyo"]
+assert home_relative("c:/users/skfcs/Git/app", "C:\\Users\\skfcs") == ["Git", "app"]
+assert home_relative("C:\\Users\\skfcs\\Git\\app") == ["Git", "app"]
+assert home_relative("/Users/me/work/app") == ["work", "app"]
+assert home_relative("/srv/repos/app") == ["app"]
 print("OK")

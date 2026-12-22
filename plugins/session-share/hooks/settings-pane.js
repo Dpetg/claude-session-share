@@ -11,7 +11,11 @@ let data = null // choices の結果
 let loading = false
 let busy = false
 let status = null // { kind: 'ok' | 'error' | 'info', lines: [...] }
-let pending = { items: {}, projects: {}, sessions: {} } // projects: キー -> 'all' | 'none'、sessions: "キー\nID" -> 共有するか
+// projects: キー -> 'all' | 'none'、sessions: "キー\nID" -> 共有するか、
+// pull: キー -> { root, all, sessions: { ID: true } } (このデバイスに取り込む)
+const EMPTY = () => ({ items: {}, projects: {}, sessions: {}, pull: {} })
+let pending = EMPTY()
+let pullKey = null // 取り込みタブで選んでいるプロジェクト
 let sessionKey = null // 会話タブで選んでいるプロジェクト
 let sessions = {} // キー -> { total, sessions: [...] } / 'loading' / { error }
 let filter = ''
@@ -124,13 +128,20 @@ async function save($) {
     const p = project(key)
     if (p && p.root) roots[key] = p.root
   }
-  const body = { items: pending.items, projects: pending.projects, sessions: sessionChanges, roots }
+  const pull = Object.entries(pending.pull).map(([key, v]) => {
+    const p = project(key)
+    const out = { key, sessions: Object.keys(v.sessions) }
+    if (v.all !== undefined) out.all = v.all
+    if (p && !p.pull) out.root = v.root !== undefined ? v.root : p.root || p.suggest
+    return out
+  })
+  const body = { items: pending.items, projects: pending.projects, sessions: sessionChanges, roots, pull }
   try {
     // 新しく共有したプロジェクトはその場で送るので、時間がかかることがある
     const r = await ccshare($, ['apply', '-'], JSON.stringify(body), 600000)
     if (r.exitCode !== 0) throw new Error(errorText(r))
-    pending = { items: {}, projects: {}, sessions: {} }
-    status = { kind: 'ok', lines: ['保存しました。全デバイスに反映されます。', ...r.stdout.trim().split('\n').filter(Boolean)] }
+    pending = EMPTY()
+    status = { kind: 'ok', lines: ['保存しました。共有の設定は全デバイスに反映されます。', ...r.stdout.trim().split('\n').filter(Boolean)] }
     busy = false
     void refreshBadge($)
     await load($)
@@ -145,7 +156,21 @@ async function save($) {
 // ---------------------------------------------------------------- 変更の管理
 
 function changeCount() {
-  return Object.keys(pending.items).length + Object.keys(pending.projects).length + Object.keys(pending.sessions).length
+  return (
+    Object.keys(pending.items).length + Object.keys(pending.projects).length + Object.keys(pending.sessions).length +
+    Object.values(pending.pull).reduce((n, v) => n + Object.keys(v.sessions).length + (v.all !== undefined ? 1 : 0), 0)
+  )
+}
+
+function pullEntry(key) {
+  if (!pending.pull[key]) pending.pull[key] = { root: undefined, all: undefined, sessions: {} }
+  return pending.pull[key]
+}
+
+// 何も変えていない取り込みの指定は消す (フォルダだけ書き換えたものも、選ぶまでは変更に数えない)
+function tidyPull(key) {
+  const v = pending.pull[key]
+  if (v && v.all === undefined && !Object.keys(v.sessions).length && v.root === undefined) delete pending.pull[key]
 }
 
 function removals() {
@@ -294,6 +319,121 @@ export function register(on) {
           }),
         )
       }
+    } else if (tab === 'pull') {
+      const stored = data.projects.filter((p) => Object.keys(p.devices || {}).length)
+      rows.push(Text({ dimColor: true, children: ['共有先にあるプロジェクトと会話を、このデバイスに取り込みます。取り込み済みの会話は、pull のたびに新しい内容に更新します。まだ取り込んでいない会話は、チェックを付けたものだけを取り込みます。'] }))
+      if (!stored.length) {
+        rows.push(Text({ children: ['共有先にプロジェクトがありません。ほかのデバイスで共有すると、ここに並びます。'] }))
+      } else {
+        if (!stored.some((p) => p.key === pullKey)) pullKey = (stored.find((p) => !p.pull) || stored[0]).key
+        const p = project(pullKey)
+        const pe = pending.pull[p.key]
+        const linked = !!p.pull
+        const allOn = pe && pe.all !== undefined ? pe.all : p.pull === 'all'
+        rows.push(
+          Select({
+            key: 'pull-project',
+            label: 'プロジェクト',
+            value: pullKey,
+            options: stored.map((q) => ({
+              value: q.key,
+              label: shortKey(q.key) + ' (' + (q.pull ? 'このデバイスに取り込み済み' : 'まだ取り込んでいません') + ')',
+            })),
+            onSelect: (value) => {
+              pullKey = value
+              page = 0
+              redraw()
+            },
+          }),
+        )
+        rows.push(Text({ dimColor: true, children: ['各デバイスのフォルダ:'] }))
+        for (const [d, path] of Object.entries(p.devices)) rows.push(Text({ dimColor: true, children: ['  ' + d + ': ' + path] }))
+        if (linked) {
+          rows.push(Text({ children: ['このデバイスのフォルダ: ' + p.root] }))
+        } else {
+          const cur = pe && pe.root !== undefined ? pe.root : p.root || p.suggest || ''
+          rows.push(
+            Input({
+              key: 'pull-root',
+              label: 'このデバイスのフォルダ',
+              placeholder: '取り込み先のフォルダ (無ければ作ります)',
+              value: cur,
+              onInput: (value) => {
+                pullEntry(p.key).root = value
+                redraw()
+              },
+              onSubmit: (value) => {
+                pullEntry(p.key).root = value
+                redraw()
+              },
+            }),
+          )
+          rows.push(Text({ dimColor: true, children: ['同じ名前のフォルダが無くても、ここで決めたフォルダに取り込みます。会話の中のパスもこのフォルダに合わせます。'] }))
+        }
+        rows.push(
+          Button({
+            key: 'pull-all',
+            plain: true,
+            onPress: () => {
+              const e2 = pullEntry(p.key)
+              const want = !allOn
+              e2.all = want === (p.pull === 'all') && linked ? undefined : want
+              tidyPull(p.key)
+              redraw()
+            },
+            children: [mark(allOn) + '新しい会話もすべて自動で取り込む', ...changedTag(!!pe && pe.all !== undefined)],
+          }),
+        )
+        const list = sessions[p.key]
+        if (list === undefined) void loadSessions($, p.key)
+        if (list === undefined || list === 'loading') {
+          rows.push(Progress({ label: '会話を読み込んでいます…' }))
+        } else if (list.error) {
+          rows.push(Text({ color: 'error', children: ['会話を読み込めませんでした: ' + list.error] }))
+        } else {
+          const shown = list.sessions.filter((x) => x.shared || x.local)
+          const pages = Math.max(1, Math.ceil(shown.length / PAGE))
+          if (page >= pages) page = pages - 1
+          if (!shown.length) rows.push(Text({ dimColor: true, children: ['共有先に会話はありません。'] }))
+          for (const x of shown.slice(page * PAGE, page * PAGE + PAGE)) {
+            const picked = !!(pe && pe.sessions[x.id])
+            const yes = x.local || x.pick || allOn || picked
+            const note = x.local ? 'このデバイスに取り込み済み (更新します)' : allOn ? '自動で取り込みます' : x.pick ? '取り込む会話に選んでいます' : ''
+            rows.push(
+              Button({
+                key: 'pull-' + x.id,
+                plain: true,
+                onPress: () => {
+                  if (x.local || x.pick || allOn) return
+                  const e2 = pullEntry(p.key)
+                  if (picked) delete e2.sessions[x.id]
+                  else e2.sessions[x.id] = true
+                  tidyPull(p.key)
+                  redraw()
+                },
+                children: [
+                  mark(yes) + (x.title || '(題名なし)'),
+                  Text({ dimColor: true, children: ['  ' + [x.last || '—', x.id.slice(0, 8), x.size, note].filter(Boolean).join(' · ')] }),
+                  ...changedTag(picked),
+                ],
+              }),
+            )
+          }
+          if (pages > 1) {
+            rows.push(
+              Box({
+                flexDirection: 'row',
+                columnGap: 2,
+                children: [
+                  Button({ key: 'prev', label: '前へ', hotkey: ',', onPress: () => { page = Math.max(0, page - 1); redraw() } }),
+                  Text({ dimColor: true, children: [(page + 1) + ' / ' + pages + ' ページ (' + shown.length + ' 件)'] }),
+                  Button({ key: 'next', label: '次へ', hotkey: '.', onPress: () => { page = Math.min(pages - 1, page + 1); redraw() } }),
+                ],
+              }),
+            )
+          }
+        }
+      }
     } else {
       const choices = data.projects
       if (!choices.length) {
@@ -397,7 +537,7 @@ export function register(on) {
         Box({
           flexDirection: 'row',
           columnGap: 3,
-          children: [tabButton('items', '共有する項目', '1'), tabButton('projects', 'プロジェクト', '2'), tabButton('sessions', '会話', '3')],
+          children: [tabButton('items', '共有する項目', '1'), tabButton('projects', 'プロジェクト', '2'), tabButton('sessions', '会話', '3'), tabButton('pull', '取り込み', '4')],
         }),
         Box({ flexDirection: 'column', children: rows }),
         ...(busy
@@ -422,7 +562,7 @@ export function register(on) {
               label: '取り消し',
               hotkey: 'u',
               onPress: () => {
-                pending = { items: {}, projects: {}, sessions: {} }
+                pending = EMPTY()
                 status = null
                 redraw()
               },

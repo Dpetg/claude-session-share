@@ -31,6 +31,7 @@ jobs:
       - run: bash tests/linked.sh
       - run: bash tests/choose.sh
       - run: bash tests/local.sh
+      - run: bash tests/pull.sh
   settings-pane:
     runs-on: ubuntu-latest
     steps:
