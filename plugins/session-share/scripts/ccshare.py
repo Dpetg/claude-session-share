@@ -2580,6 +2580,33 @@ def cmd_choices(args):
     print(json.dumps(out, ensure_ascii=False, indent=1))
 
 
+def cmd_shared(args):
+    """この会話を共有しているか (設定画面の印用)。共有先には問い合わせず、手元のコピーだけを見るので速い。
+    {"setup", "key", "linked", "mode": all/some/none, "on": 共有するか, "stored": 共有先にあるか, "auto"}"""
+    cfg = load_json(ccshare_dir() / "config.json", None)
+    if not cfg:
+        print(json.dumps({"setup": False}))
+        return
+    path = args.project or os.getcwd()
+    key, root = find_project(cfg, path)
+    if not key and Path(path).is_dir():
+        key = default_project_key(path)
+    out = {"setup": True, "key": key, "linked": bool(root), "auto": bool(cfg.get("auto"))}
+    if not key:
+        out.update(mode="none", on=False, stored=False)
+    else:
+        opts = store_options(cfg)
+        mode = project_mode(opts, key, bool(root) or project_store(cfg, key).is_dir())
+        sid = args.session or ""
+        if mode == "all":
+            on = sid not in opts.get("exclude", {}).get("sessions", {}).get(key, [])
+        else:
+            on = mode == "some" and sid in opts.get("only", {}).get(key, [])
+        stored = bool(sid) and stored_exists(project_store(cfg, key) / "sessions" / (sid + ".jsonl"))
+        out.update(mode=mode, on=on, stored=stored)
+    print(json.dumps(out, ensure_ascii=False))
+
+
 def cmd_apply(args):
     """選んだ変更をまとめて反映する。JSON は引数か標準入力 (-) で渡す:
     {"items": {名前: 共有するか}, "projects": {キー: 除外するか}, "sessions": [{"key", "id", "excluded"}]}"""
@@ -2704,6 +2731,10 @@ def main():
     a.add_argument("--project", help="このプロジェクト (キーかパス) の会話を一覧する")
     a.add_argument("--limit", type=int, default=40, help="会話をいくつまで出すか (新しい順)")
     a.set_defaults(fn=cmd_choices)
+    a = sp.add_parser("shared", help="この会話を共有しているかを JSON で出す (設定画面の印用)")
+    a.add_argument("--session", help="会話 ID")
+    a.add_argument("--project", help="プロジェクトのフォルダ (既定: カレント)")
+    a.set_defaults(fn=cmd_shared)
     a = sp.add_parser("apply", help="選んだ変更をまとめて反映する (/session-share:choose 用)")
     a.add_argument("changes", nargs="?", help='JSON。省略か - で標準入力')
     a.set_defaults(fn=cmd_apply)
