@@ -11,9 +11,12 @@ const STATE = {
     { name: 'mcp', on: false, desc: 'MCP サーバの設定' },
   ],
   projects: [
-    { key: 'example.com/me/demo', root: '/w/demo', linked: true, local: 2, mode: 'all', selected: 0, excluded: false, shared: 2, size: '1 KB', excluded_sessions: 1 },
+    { key: 'example.com/me/demo', root: '/w/demo', linked: true, local: 2, mode: 'all', selected: 0, excluded: false, shared: 2, size: '1 KB', excluded_sessions: 1,
+      devices: { devA: '/w/demo' }, pull: 'all', suggest: null },
     { key: 'example.com/me/local', root: '/w/local', linked: false, local: 2, mode: 'none', selected: 0, excluded: false, shared: 0, size: '0 B', excluded_sessions: 0 },
     { key: 'example.com/me/notes', root: null, linked: false, local: 0, mode: 'none', selected: 0, excluded: true, shared: 0, size: '0 B', excluded_sessions: 0 },
+    { key: 'example.com/me/remote', root: null, linked: false, local: 0, mode: 'all', selected: 0, excluded: false, shared: 2, size: '2 KB', excluded_sessions: 0,
+      devices: { 'win-pc': 'C:\\Users\\me\\Git\\remote' }, pull: null, suggest: '/Users/me/Git/remote' },
   ],
 }
 const SESSIONS: Record<string, unknown> = {
@@ -25,6 +28,17 @@ const SESSIONS: Record<string, unknown> = {
     sessions: [
       { id: 's2-aaaaaaaa', title: '請求データの取り込み', last: '2026-12-02 10:00', local: true, shared: true, excluded: false, on: true, size: '1 KB' },
       { id: 's1-bbbbbbbb', title: '見積書の改修', last: '2026-12-01 10:00', local: true, shared: false, excluded: true, on: false, size: '2 KB' },
+    ],
+  },
+  'example.com/me/remote': {
+    key: 'example.com/me/remote',
+    root: null,
+    mode: 'all',
+    pull: null,
+    total: 2,
+    sessions: [
+      { id: 'r2-eeeeeeee', title: 'Windows で始めた会話 2', last: '2026-12-06 10:00', local: false, shared: true, excluded: false, on: true, pick: false, size: '1 KB' },
+      { id: 'r1-ffffffff', title: 'Windows で始めた会話 1', last: '2026-12-05 10:00', local: false, shared: true, excluded: false, on: true, pick: false, size: '1 KB' },
     ],
   },
   'example.com/me/local': {
@@ -122,9 +136,10 @@ test('項目・プロジェクト・会話を切り替えて、まとめて保�
     projects: { 'example.com/me/notes': 'all' },
     sessions: [{ key: 'example.com/me/demo', id: 's1-bbbbbbbb', share: true }],
     roots: { 'example.com/me/demo': '/w/demo' },
+    pull: [],
   })
   await ui.press({ key: 'tab-items' })
-  expect(await ui.find({ type: 'Text', text: '保存しました。全デバイスに反映されます。' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '保存しました。共有の設定は全デバイスに反映されます。' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: '変更はありません' })).toBeDefined()
 })
 
@@ -202,6 +217,7 @@ test('このデバイスのまだ共有していないプロジェクトから�
     projects: {},
     sessions: [{ key: 'example.com/me/local', id: 'l1-dddddddd', share: true }],
     roots: { 'example.com/me/local': '/w/local' },
+    pull: [],
   })
 })
 
@@ -268,5 +284,52 @@ test('保存している間はインジケーターを出す', async ($, on) => 
   await tick()
   await tick()
   expect(await ui.find({ text: /保存しています…/ })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: '保存しました。全デバイスに反映されます。' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '保存しました。共有の設定は全デバイスに反映されます。' })).toBeDefined()
+})
+
+test('共有先のプロジェクトを、フォルダを決めて、選んだ会話だけ取り込む', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-pull' })
+  await tick()
+  await ui.press({ key: 'tab-pull' })
+  // まだ取り込んでいないプロジェクトが先に選ばれ、各デバイスのフォルダと取り込み先の候補が出る
+  expect(await ui.find({ type: 'Text', text: /win-pc: C:\\Users\\me\\Git\\remote/ })).toBeDefined()
+  expect(await ui.find({ key: 'pull-root' })).toBeDefined()
+  expect(await ui.find({ key: 'pull-all', text: /\[ \] 新しい会話もすべて自動で取り込む/ })).toBeDefined()
+  await ui.input({ key: 'pull-root', text: '/Users/me/projects/remote', kind: 'change' })
+  expect(await ui.find({ type: 'Text', text: '変更はありません' })).toBeDefined()
+  await ui.press({ key: 'pull-r1-ffffffff' })
+  expect(await ui.find({ key: 'pull-r1-ffffffff', text: /\[x\] Windows で始めた会話 1/ })).toBeDefined()
+  expect(await ui.find({ key: 'pull-r2-eeeeeeee', text: /\[ \] Windows で始めた会話 2/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '未保存の変更 1 件' })).toBeDefined()
+  await ui.press({ key: 'save' })
+  await tick()
+  const apply = calls.find((c) => c.argv.includes('apply'))
+  expect(JSON.parse(apply!.stdin!).pull).toEqual([
+    { key: 'example.com/me/remote', sessions: ['r1-ffffffff'], root: '/Users/me/projects/remote' },
+  ])
+})
+
+test('取り込みで「新しい会話もすべて」にすると、すべてにチェックが付く', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-pull' })
+  await tick()
+  await ui.press({ key: 'pull-all' })
+  expect(await ui.find({ key: 'pull-r2-eeeeeeee', text: /\[x\]/ })).toBeDefined()
+  await ui.press({ key: 'save' })
+  await tick()
+  const apply = calls.find((c) => c.argv.includes('apply'))
+  expect(JSON.parse(apply!.stdin!).pull).toEqual([
+    { key: 'example.com/me/remote', sessions: [], all: true, root: '/Users/me/Git/remote' },
+  ])
 })

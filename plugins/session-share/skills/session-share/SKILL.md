@@ -18,7 +18,7 @@ description: Claude Code の会話履歴と設定を Windows / macOS / Linux や
 | `/session-share:items` | 共有する設定項目の追加・削除 (例: `add rules`, `add mcp`, `add file-history`) |
 | `/session-share:exclude` | プロジェクト・会話を同期から外す (`project` / `session [ID]`) |
 | `/session-share:include` | 除外を取り消す |
-| `/session-share-settings` | 設定画面 (共有する項目・プロジェクト・会話を一覧でオン・オフして保存。このデバイスのまだ共有していないプロジェクト・会話も選んで共有できる) |
+| `/session-share-settings` | 設定画面 (共有する項目・プロジェクト・会話を一覧でオン・オフして保存。このデバイスのまだ共有していないプロジェクト・会話も選んで共有できる。「取り込み」タブで、共有先の会話を取り込み先のフォルダを決めて選んで取り込める) |
 | `/session-share:choose` | 共有する項目・プロジェクト・会話を選択肢から選んで切り替える |
 | `/session-share:auto on` | 起動時 pull / 終了時 push を自動化 |
 | `/session-share:secrets` | 秘密情報の扱い (伏せ字 / 警告のみ / 送らない) |
