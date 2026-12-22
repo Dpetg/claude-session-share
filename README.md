@@ -13,6 +13,7 @@ A Claude Code plugin that shares your **conversation history and settings** betw
 - `/session-share:auto on` pulls when Claude Code starts and pushes when it exits
 - Also shares Claude Code's per-project auto memory (`~/.claude/projects/<project>/memory/`)
 - Detects API keys, tokens and private keys before pushing and masks them as `[REDACTED:<kind>]` (your local copy is untouched)
+- `/session-share:encrypt on` encrypts everything stored in the sync repository; the key stays on your devices ([Encrypting the sync repository](#encrypting-the-sync-repository))
 - `/session-share:prune` removes old conversations from the sync repository and can squash its git history to reclaim space
 - `/session-share:exclude` keeps a whole project or a single conversation out of sync, or toggle them in the `/session-share-settings` pane
 - Plan-mode plans travel with their conversation. Pre-edit snapshots (file-history) and MCP server settings (without secret values) can be shared too
@@ -26,6 +27,7 @@ Project files themselves are expected to be shared with Git. This plugin only sh
 - Python 3.8+ (standard library only; `py` works on Windows)
 - git and a **private** git repository to sync through (GitHub, GitLab, or your own git server), or a synced folder such as OneDrive, Dropbox or Google Drive
 - On Windows, Git for Windows (Git Bash)
+- Only for encryption: the Python cryptography library (`/session-share:encrypt install` installs it)
 
 ## Install
 
@@ -158,6 +160,35 @@ The setting is stored in the sync repository and applies to every device. Detect
 
 > **Warning**: conversations can contain code and secrets. Always keep the sync repository private.
 
+## Encrypting the sync repository
+
+`/session-share:encrypt on` (or the Encryption tab of the settings pane) encrypts everything the plugin keeps in the sync repository or cloud drive. Only ciphertext is stored there, so someone who can read the repository or drive cannot read your data.
+
+- **Cipher**: AES-256-GCM via the Python [cryptography](https://cryptography.io/) library (no home-made crypto). If it is missing, `/session-share:encrypt install` (or the button in the pane) installs it with pip into `~/.ccshare/pylib`, without touching the system Python (works with `py -3` on Windows, macOS and Linux). Data is compressed before encryption.
+- **Key**: 32 random bytes, kept as a `ccsk1-...` string in `~/.ccshare/encryption-key.txt` on each device only (readable by you only on macOS/Linux). **The key is never stored in the sync repository.** Only a key fingerprint (16 characters derived from the key; the key cannot be recovered from it) is stored, so a device with the wrong key is detected.
+- **If you lose the key, nobody (including you) can read the data in the sync repository.** Show the key and save it in a password manager. Conversations on each device are untouched, so you can re-encrypt with a new key and keep sharing.
+
+| Encrypted | Not encrypted |
+|---|---|
+| Conversation contents and titles, subagent transcripts | The fact that the store is encrypted, the key fingerprint, the history epoch (`ccshare.json`) |
+| Project keys (repository URLs), per-device paths, device names, section names | Number of files and their approximate sizes |
+| Memory, plans, snapshots, MCP settings | Modification times (git commit times, drive timestamps) |
+| Shared settings (`config/`) and sharing options (exclusions, selections, secret handling) | Git commit author (each device's git config; commit messages become `ccshare: sync` without device names) |
+| File names and layout (files are stored as `encrypted/ab/<HMAC>.bin`) | |
+
+**Other devices**: update the plugin to v0.17.0 or later, show the key on the device that turned encryption on (settings pane → Encryption → Show key) and enter it in the Encryption tab on the other device. In a terminal, run `encrypt key` yourself to show it and `encrypt import` on the other device to paste it (input is hidden). Do not paste the key into a chat with Claude or into email: it would stay in the conversation history. Key strings found in conversations are masked like other secrets.
+
+**Plaintext in history**: data pushed before encryption stays in the git history. `/session-share:encrypt on --squash` (or "Remove history from before encryption" in the pane) rewrites the history to a single commit containing only ciphertext and force-pushes it. **This cannot be undone**; other devices follow automatically on their next sync. GitHub and similar hosts may keep unreferenced commits for a while, so recreate the repository to remove them completely. Cloud drives may keep pre-encryption files in their trash or version history.
+
+**Mixed devices are safe**:
+- An encrypted store contains plain files named `config` and `projects`. session-share v0.16.0 and earlier cannot create folders there, so they stop with an error instead of writing plaintext (update the plugin on that device).
+- Without encryption nothing changes.
+- A device without the key neither pulls nor pushes and tells you to import the key.
+- Ciphertext cannot be merged by git, so when two devices push at the same time ccshare decrypts and merges the files itself. If a file cannot be merged, the other device's version stays in the store and yours is pulled back as a separate conversation (or a `.from-other-device.` file for memory), so neither is lost. Cloud-drive conflict copies are pulled as separate conversations too, and partially synced files are retried on the next sync.
+- `/session-share:encrypt off` turns it back into plaintext (other devices push plaintext from their next sync).
+
+**Size**: git cannot delta-compress ciphertext, so while encrypted, large conversations are split into 4 MB parts and only the changed part is re-sent. Each push still adds the changed parts to the history, so run `/session-share:prune --squash` from time to time.
+
 ## Keeping the sync repository small
 
 Every push commits the latest version of each changed conversation, so the repository grows over time.
@@ -190,6 +221,7 @@ bash tests/large.sh           # splitting large conversations, and recovering fr
 bash tests/linked.sh          # exclusions, and sharing plans, snapshots and MCP settings
 bash tests/choose.sh          # the listing (choices) and apply commands behind the settings pane and /session-share:choose
 bash tests/update.sh          # checking for and installing a new plugin version (claude plugin update)
+bash tests/encrypt.sh          # encryption, key transfer, concurrent pushes, mixing with old versions (needs pip install cryptography)
 (cd plugins/session-share && claude plugin test)   # the settings pane (a mod): toggling and saving
 ```
 

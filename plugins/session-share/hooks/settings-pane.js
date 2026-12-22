@@ -6,7 +6,7 @@ const PANE = 'session-share-settings'
 const PAGE = 15
 
 // 画面の状態
-let tab = 'items' // items | share | pull
+let tab = 'items' // items | share | pull | encrypt
 let data = null // choices の結果
 let loading = false
 let busy = false
@@ -25,6 +25,13 @@ let python = null // 動いた Python の呼び方
 let sessionCwd = null // このセッションのフォルダ
 let badge = null // このセッションを共有しているか (ccshare shared の結果)。入力欄の上の帯に出す
 let opening = null // デスクトップアプリで開いているセッションの ID
+// 暗号化: ccshare encrypt status --json の結果 / 'loading' / { error }
+let enc = null
+let encBusy = null // 実行中の操作の説明
+let encMsg = null // { kind, lines }
+let encConfirm = null // 確認待ちの操作: 'on' | 'off' | 'squash'
+let shownKey = null // 「鍵を表示」で出した鍵の文字列 (この画面の中だけ)
+let keyInput = '' // 取り込む鍵
 // プラグインの更新: ccshare update --check の結果 / 'checking'。updating は更新中、updated は更新した結果
 let upd = null
 let updating = false
@@ -89,9 +96,59 @@ async function load($) {
       if (p.root && sessionCwd && (sessionCwd === p.root || sessionCwd.startsWith(p.root + '/') || sessionCwd.startsWith(p.root + '\\'))) expanded.share.add(p.key)
     }
   } catch (err) {
-    status = { kind: 'error', lines: ['読み込めませんでした: ' + (err.message || err)] }
+    const msg = String(err.message || err)
+    status = { kind: 'error', lines: ['読み込めませんでした: ' + msg] }
+    // 暗号化した共有先で鍵がまだない: 鍵を取り込む画面を出す
+    if (msg.includes('encrypt import')) tab = 'encrypt'
   }
   loading = false
+  void loadEnc($)
+  $.ui.invalidate('ui.render')
+}
+
+// ---------------------------------------------------------------- 暗号化
+
+async function loadEnc($) {
+  if (enc === null) enc = 'loading'
+  $.ui.invalidate('ui.render')
+  try {
+    const r = await ccshare($, ['encrypt', 'status', '--json'], undefined, 60000)
+    if (r.exitCode !== 0) throw new Error(errorText(r))
+    enc = JSON.parse(r.stdout)
+  } catch (err) {
+    enc = { error: String(err.message || err) }
+  }
+  $.ui.invalidate('ui.render')
+}
+
+// 暗号化の操作 (on / off / import / install / squash) を実行して、結果を出し、状態を読み直す
+async function encAction($, label, args, stdin) {
+  if (encBusy) return
+  encBusy = label
+  encMsg = null
+  encConfirm = null
+  $.ui.invalidate('ui.render')
+  try {
+    const r = await ccshare($, ['encrypt', ...args], stdin, 600000)
+    const lines = (clean(r.stdout) + (r.exitCode !== 0 ? '\n' + errorText(r) : '')).split('\n').map((l) => l.replace(/^ccshare: /, '')).filter((l) => l.trim())
+    encMsg = { kind: r.exitCode === 0 ? 'ok' : 'error', lines: lines.length ? lines : ['終了コード ' + r.exitCode] }
+  } catch (err) {
+    encMsg = { kind: 'error', lines: [String(err.message || err)] }
+  }
+  encBusy = null
+  await loadEnc($)
+  status = null
+  void load($)
+}
+
+async function showKey($) {
+  try {
+    const r = await ccshare($, ['encrypt', 'key', '--show'], undefined, 30000)
+    if (r.exitCode !== 0) throw new Error(errorText(r))
+    shownKey = clean(r.stdout)
+  } catch (err) {
+    encMsg = { kind: 'error', lines: [String(err.message || err)] }
+  }
   $.ui.invalidate('ui.render')
 }
 
@@ -579,6 +636,77 @@ export function register(on) {
       ]
     }
 
+    // 暗号化のタブ
+    const encRows = () => {
+      const out = []
+      const dim = (t) => Text({ dimColor: true, children: [t] })
+      const row = (children) => Box({ flexDirection: 'row', columnGap: 2, children })
+      if (enc === null || enc === 'loading') return [Progress({ label: '暗号化の状態を読み込んでいます…' })]
+      if (enc.error) return [Text({ color: 'error', children: ['暗号化の状態を読み込めませんでした: ' + enc.error] })]
+      if (!enc.setup) return [dim('先に初期設定 (/session-share:setup) をしてください。')]
+      out.push(Text({ bold: true, children: ['共有先の暗号化: ' + (enc.on ? 'オン' : 'オフ')] }))
+      out.push(dim('暗号化すると、共有先 (GitHub やクラウドドライブ) には暗号文だけを置きます。鍵は各デバイスにだけ置き、共有先には置きません。'))
+      out.push(dim('暗号化するもの: セッションの本文と題名、作業フォルダの名前とパス、セクション名、メモリ、プラン、共有する設定、共有の設定、ファイルの名前'))
+      out.push(dim('暗号化しないもの: 暗号化していることと鍵の指紋、ファイルの数とおおよその大きさ、更新した日時'))
+      if (enc.on) {
+        const mine = !enc.has_key ? 'このデバイスに鍵がありません' : enc.key_matches === false ? 'このデバイスの鍵は、共有先の鍵と違います' : 'このデバイスに鍵があります'
+        out.push(Text({ color: enc.has_key && enc.key_matches !== false ? 'success' : 'warning', children: [mine + ' (共有先の鍵の指紋 ' + enc.key_id + ')'] }))
+      }
+      if (encBusy) return [...out, Progress({ label: encBusy })]
+      if (!enc.library) {
+        out.push(Text({ color: 'warning', children: ['暗号化に使うライブラリ (cryptography) がこのデバイスにありません。'] }))
+        out.push(Button({ key: 'enc-install', label: 'ライブラリを入れる (pip)', variant: 'primary', onPress: () => { void encAction($, 'ライブラリを入れています…', ['install']) } }))
+      } else if (enc.on && (!enc.has_key || enc.key_matches === false)) {
+        out.push(dim('暗号化をオンにしたデバイスの「鍵を表示」で出る鍵 (ccsk1- で始まる文字列) を入れてください。'))
+        out.push(Input({ key: 'enc-key', label: '鍵', placeholder: 'ccsk1-xxxxx-xxxxx-…', value: keyInput, onInput: (v) => { keyInput = v; redraw() }, onSubmit: (v) => { keyInput = v; redraw() } }))
+        out.push(Button({ key: 'enc-import', label: '鍵を取り込む', variant: 'primary', onPress: () => { const k = keyInput; keyInput = ''; void encAction($, '鍵を確かめています…', ['import', '--file', '-'], k) } }))
+      } else if (!enc.on) {
+        if (encConfirm === 'on') {
+          out.push(Text({ color: 'warning', children: ['暗号化をオンにすると、新しい鍵をこのデバイスに作ります。鍵をなくすと、共有先のデータはだれにも (あなたにも) 読めなくなります。'] }))
+          out.push(Text({ color: 'warning', children: ['ほかのデバイスは、プラグインを v0.17.0 以降に更新して鍵を取り込むまで同期できません。'] }))
+          out.push(row([
+            Button({ key: 'enc-on-yes', label: '暗号化をオンにする', variant: 'primary', onPress: () => { void encAction($, '暗号化しています…', ['on']) } }),
+            Button({ key: 'enc-cancel', label: 'やめる', onPress: () => { encConfirm = null; redraw() } }),
+          ]))
+        } else {
+          out.push(Button({ key: 'enc-on', label: '暗号化をオンにする…', onPress: () => { encConfirm = 'on'; redraw() } }))
+        }
+      } else {
+        if (shownKey) {
+          out.push(Text({ color: 'warning', children: [shownKey] }))
+          out.push(dim('この鍵を、パスワード管理アプリなどに控えてください。ほかのデバイスでは、この画面の「暗号化」で入れます。チャットやメールには貼らないでください。'))
+          out.push(Button({ key: 'enc-hide', label: '鍵を隠す', onPress: () => { shownKey = null; redraw() } }))
+        } else {
+          out.push(Button({ key: 'enc-show', label: '鍵を表示', onPress: () => { void showKey($) } }))
+        }
+        if (encConfirm === 'squash') {
+          out.push(Text({ color: 'warning', children: ['git の履歴を 1 つにまとめ直し、暗号化する前の平文の履歴を共有先から外します。元に戻せません。'] }))
+          out.push(row([
+            Button({ key: 'enc-squash-yes', label: '履歴を作り直す', variant: 'primary', onPress: () => { void encAction($, '履歴を作り直しています…', ['on', '--squash']) } }),
+            Button({ key: 'enc-cancel', label: 'やめる', onPress: () => { encConfirm = null; redraw() } }),
+          ]))
+        } else if (encConfirm === 'off') {
+          out.push(Text({ color: 'warning', children: ['共有先を平文に戻します。ほかのデバイスも、次の同期から平文で送ります。'] }))
+          out.push(row([
+            Button({ key: 'enc-off-yes', label: '暗号化をやめる', onPress: () => { void encAction($, '平文に戻しています…', ['off']) } }),
+            Button({ key: 'enc-cancel', label: 'やめる', onPress: () => { encConfirm = null; redraw() } }),
+          ]))
+        } else {
+          out.push(row([
+            ...(enc.backend === 'git' ? [Button({ key: 'enc-squash', plain: true, label: '暗号化する前の履歴を消す…', onPress: () => { encConfirm = 'squash'; redraw() } })] : []),
+            Button({ key: 'enc-off', plain: true, label: '暗号化をやめる…', onPress: () => { encConfirm = 'off'; redraw() } }),
+          ]))
+        }
+      }
+      if (encMsg) {
+        out.push(Box({
+          flexDirection: 'column',
+          children: encMsg.lines.map((l, i) => (encMsg.kind === 'error' ? Text({ color: 'error', children: [l] }) : Text({ color: i === 0 ? 'success' : undefined, dimColor: i > 0, children: [l] }))),
+        }))
+      }
+      return out
+    }
+
     const rows = []
     if (term && !e.props.isFocused) {
       rows.push(Text({ dimColor: true, children: ['Ctrl+X → Tab でこの画面を操作 (入力欄の上の帯に移ったら、もう一度 Ctrl+X → Tab)。Tab で移動、Enter で切り替え、Esc で入力欄に戻る'] }))
@@ -588,7 +716,9 @@ export function register(on) {
     if (!data && !loading && !status) void load($)
     if (upd === null) void checkUpdate($, false)
     if (data && loading && !busy) rows.push(Progress({ label: '読み込み直しています…' }))
-    if (!data) {
+    if (tab === 'encrypt') {
+      rows.push(...encRows())
+    } else if (!data) {
       rows.push(loading ? Progress({ label: '共有の状態を読み込んでいます…' }) : Text({ dimColor: true, children: ['共有の状態を読み込めませんでした。'] }))
     } else if (tab === 'items') {
       rows.push(Text({ dimColor: true, children: ['全デバイスで共通です。オフにした項目は共有先から削除します (手元のファイルは消えません)。'] }))
@@ -809,7 +939,7 @@ export function register(on) {
         Box({
           flexDirection: 'row',
           columnGap: 3,
-          children: [tabButton('items', '共有する項目', '1'), tabButton('share', '共有する作業フォルダ・セッション', '2'), tabButton('pull', '取り込み', '3')],
+          children: [tabButton('items', '共有する項目', '1'), tabButton('share', '共有する作業フォルダ・セッション', '2'), tabButton('pull', '取り込み', '3'), tabButton('encrypt', '暗号化', '4')],
         }),
         Box({ flexDirection: 'column', children: rows }),
         ...(busy

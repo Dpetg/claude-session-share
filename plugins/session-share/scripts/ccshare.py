@@ -21,21 +21,30 @@
       mcp.json                             全作業フォルダ共通の MCP サーバ (user スコープ, 秘密情報は除く, 任意)
       ccshare.json                         全デバイス共通のオプション (秘密情報の扱い・除外・共有する項目)
 
+暗号化したストア (encrypt on) では、上の中身を 1 ファイルずつ暗号化して encrypted/ に置き、平文は各デバイスの
+~/.ccshare/plain に置く (詳しくは「暗号化」の節)。鍵は ~/.ccshare/encryption-key.txt (同期しない)。
+
 ローカル設定 (同期しない): ~/.ccshare/config.json, ~/.ccshare/state.json
 """
 import argparse
+import base64
 import datetime
 import fnmatch
 import hashlib
+import hmac
+import importlib
 import json
 import os
 import platform
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import uuid
+import zlib
 from pathlib import Path
 
 PH_PROJECT = "{{CCSHARE_PROJECT}}"
@@ -358,6 +367,7 @@ SECRET_PATTERNS = [
     ("Google API キー", re.compile(r"AIza[0-9A-Za-z_\-]{35}")),
     ("Slack トークン", re.compile(r"xox[abposr]-[A-Za-z0-9\-]{10,}")),
     ("Stripe キー", re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{20,}")),
+    ("session-share の暗号化の鍵", re.compile(r"ccsk1-[a-z2-7]{5}(?:-[a-z2-7]{1,5}){6,}")),
     ("JWT", re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}")),
 ]
 # KEY=値 / "password": "値" のような代入。値がコードらしいもの (関数呼び出しや変数参照) は除く
@@ -474,10 +484,6 @@ def slimmer(cfg):
 
 # ---------------------------------------------------------------- ストア / バックエンド
 
-def store_path(cfg):
-    return Path(cfg["store"]).expanduser()
-
-
 def git_store(cfg):
     return cfg.get("backend", "git") == "git"
 
@@ -487,20 +493,43 @@ def store_has_remote(st):
 
 
 def store_fetch(cfg):
-    st = store_path(cfg)
+    st = repo_path(cfg)
     if git_store(cfg) and store_has_remote(st):
         if not run(["git", "ls-remote", "--heads", "origin"], cwd=st, check=False).stdout.strip():
-            return  # リモートが空 (最初の push 前)
-        if follow_squash(st):
-            return
-        r = run(["git", "pull", "--rebase", "--autostash"], cwd=st, check=False)
-        unmerged = run(["git", "diff", "--name-only", "--diff-filter=U"], cwd=st, check=False).stdout.strip()
-        if unmerged or "CONFLICT" in r.stdout + r.stderr:
-            # 競合したまま進むと、競合マーカー入りのファイルを push してしまう
-            sys.exit("ccshare: ストアの git pull で競合しました。{} を確認してから再実行してください:\n{}".format(
-                st, unmerged or r.stderr.strip()))
-        if r.returncode != 0:
-            print("警告: ストアの git pull に失敗しました:\n" + r.stderr.strip())
+            pass  # リモートが空 (最初の push 前)
+        elif follow_squash(st):
+            pass
+        elif store_encryption(cfg) or remote_encrypted(st):
+            enc_integrate(cfg, st, fetch=False)
+        else:
+            r = run(["git", "pull", "--rebase", "--autostash"], cwd=st, check=False)
+            unmerged = run(["git", "diff", "--name-only", "--diff-filter=U"], cwd=st, check=False).stdout.strip()
+            if unmerged or "CONFLICT" in r.stdout + r.stderr:
+                # 競合したまま進むと、競合マーカー入りのファイルを push してしまう
+                sys.exit("ccshare: ストアの git pull で競合しました。{} を確認してから再実行してください:\n{}".format(
+                    st, unmerged or r.stderr.strip()))
+            if r.returncode != 0:
+                print("警告: ストアの git pull に失敗しました:\n" + r.stderr.strip())
+    if store_encryption(cfg):
+        decrypt_sync(cfg)
+    elif plain_dir().exists():
+        # 暗号化をやめた共有先: 前の平文のコピーは使わない (残すと、消したものを送り直してしまう)
+        shutil.rmtree(str(plain_dir()), ignore_errors=True)
+        try:
+            plain_index_path().unlink()
+        except OSError:
+            pass
+
+
+def remote_encrypted(st):
+    """fetch した相手側の ccshare.json が暗号化を示しているか。"""
+    run(["git", "fetch", "-q", "origin"], cwd=st, check=False)
+    branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=st, check=False).stdout.strip()
+    ref = "origin/" + (branch if branch and branch != "HEAD" else remote_default_branch(st))
+    try:
+        return bool(json.loads((git_blob(st, ref, "ccshare.json") or b"{}").decode("utf-8")).get("encryption"))
+    except ValueError:
+        return False
 
 
 def follow_squash(st):
@@ -526,7 +555,12 @@ def follow_squash(st):
 
 
 def store_commit(cfg, message):
-    st = store_path(cfg)
+    st = repo_path(cfg)
+    encrypted = store_encryption(cfg)
+    if encrypted:
+        encrypt_sync(cfg)
+        write_blockers(st)
+        message = "ccshare: sync"  # 暗号化しているときは、デバイス名などをコミットに残さない
     if not git_store(cfg):
         return
     # まだ送れていないコミットは 1 つにまとめ直す。push を拒否されたファイル
@@ -558,6 +592,10 @@ def store_commit(cfg, message):
             if r.returncode == 0:
                 return
             errors.append(r.stderr.strip())
+            if encrypted:
+                enc_integrate(cfg, st)
+                decrypt_sync(cfg, quiet=True)
+                continue
             r = run(["git", "pull", "--rebase", "--autostash"], cwd=st, check=False)
             if r.returncode != 0:
                 errors.append(r.stderr.strip())
@@ -571,6 +609,501 @@ def store_commit(cfg, message):
 
 def device_id(cfg):
     return cfg["device"]
+
+
+# ---------------------------------------------------------------- 暗号化 (任意)
+#
+# 共有先 (git リポジトリやクラウドドライブ) には暗号文だけを置き、平文は各デバイスの ~/.ccshare/plain に置く。
+# ccshare のほかの処理は store_path() (暗号化しているときは ~/.ccshare/plain) だけを読み書きし、
+# 共有先との出し入れ (store_fetch / store_commit) のところで、復号と暗号化をまとめて行う。
+#
+# 暗号化した共有先の構成:
+#   ccshare.json           平文。暗号化の方式・鍵の指紋・履歴の世代 (history_epoch) だけ
+#   encrypted/ab/<名前>.bin 1 ファイルずつ暗号化したもの。名前は元のパスの HMAC (元のパスは暗号文の中)
+#   config, projects       古い版の ccshare が平文を書き込めないようにするための、ただのファイル
+#
+# 暗号: AES-256-GCM (Python の cryptography ライブラリ)。鍵は 32 バイトの乱数で、HKDF-SHA256 で
+# 暗号化用・ファイル名用・指紋用の鍵を作る。中身は zlib で圧縮してから暗号化する。
+
+ENC_DIR = "encrypted"
+ENC_BLOCKERS = ("config", "projects")
+ENC_MAGIC = b"CCSE\x01"
+ENC_FORMAT = 1
+KEY_PREFIX = "ccsk1-"
+ENC_PART_LIMIT = int(os.environ.get("CCSHARE_ENC_PART_LIMIT") or 4 * 1024 * 1024)
+BLOCKER_TEXT = ("This store is encrypted by session-share 0.17.0 or later. Update the plugin on this device.\n"
+                "この共有先は session-share 0.17.0 以降で暗号化されています。このデバイスのプラグインを更新してください。\n")
+_enc_cache = {}
+
+
+def repo_path(cfg):
+    """共有先の手元コピー (git のリポジトリかクラウドドライブのフォルダ) そのもの。"""
+    return Path(cfg["store"]).expanduser()
+
+
+def plain_dir():
+    return ccshare_dir() / "plain"
+
+
+def plain_index_path():
+    return ccshare_dir() / "plain-index.json"
+
+
+def key_path():
+    return ccshare_dir() / "encryption-key.txt"
+
+
+def store_encryption(cfg):
+    """共有先が暗号化されていれば、その情報 (ccshare.json の encryption) を返す。"""
+    p = repo_path(cfg) / "ccshare.json"
+    try:
+        mt = p.stat().st_mtime_ns
+    except OSError:
+        return None
+    hit = _enc_cache.get(str(p))
+    if hit and hit[0] == mt:
+        return hit[1]
+    e = load_json(p, {}).get("encryption")
+    e = e if isinstance(e, dict) else None
+    _enc_cache[str(p)] = (mt, e)
+    return e
+
+
+def store_path(cfg):
+    """ccshare が読み書きする共有先の中身 (平文)。暗号化しているときは、このデバイスの復号済みのコピー。"""
+    if store_encryption(cfg):
+        global PART_LIMIT
+        enc_keys(cfg)  # 鍵が無ければここで止まる
+        PART_LIMIT = min(PART_LIMIT, ENC_PART_LIMIT)  # 暗号文は git で差分圧縮できないので、細かく分けて送り直す量を減らす
+        return plain_dir()
+    return repo_path(cfg)
+
+
+# --- ライブラリ
+
+def pylib_dir():
+    return ccshare_dir() / "pylib" / "py{}{}".format(*sys.version_info[:2])
+
+
+def crypto_lib():
+    """cryptography ライブラリ (無ければ None)。encrypt install で ~/.ccshare/pylib に入れたものも探す。"""
+    for attempt in (0, 1):
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+            from cryptography.hazmat.primitives import hashes
+            return AESGCM, HKDF, hashes
+        except ImportError:
+            d = str(pylib_dir())
+            if attempt or not Path(d).is_dir() or d in sys.path:
+                return None
+            sys.path.insert(0, d)
+    return None
+
+
+def install_hint():
+    return ("暗号化に使うライブラリ cryptography がこのデバイスにありません。次のどちらかで入れてください:\n"
+            "  /session-share:encrypt install  (または ccshare.py encrypt install)\n"
+            "  {} -m pip install --user cryptography".format("py -3" if is_windows() else "python3"))
+
+
+def install_crypto():
+    if crypto_lib():
+        return True
+    d = pylib_dir()
+    print("暗号化に使うライブラリ cryptography を {} に入れます (pip)...".format(d))
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--quiet",
+                        "--upgrade", "--target", str(d), "cryptography"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        print((r.stderr or r.stdout).strip()[-1500:])
+        print("入れられませんでした。" + ("pip が無い場合は `sudo apt install python3-cryptography` などでも入れられます。"
+                                       if os_name() == "linux" else ""))
+        return False
+    importlib.invalidate_caches()
+    if not crypto_lib():
+        print("入れたライブラリを読み込めませんでした ({})。".format(d))
+        return False
+    print("入れました。")
+    return True
+
+
+# --- 鍵
+
+def format_key(raw):
+    s = base64.b32encode(raw + hashlib.sha256(raw).digest()[:2]).decode().rstrip("=").lower()
+    return KEY_PREFIX + "-".join(s[i:i + 5] for i in range(0, len(s), 5))
+
+
+def parse_key(text):
+    """鍵の文字列 (ccsk1-xxxxx-...) を 32 バイトに戻す。打ち間違いは確認用の 2 バイトで見つける。"""
+    t = re.sub(r"[\s\-]", "", (text or "").strip().lower())
+    pre = KEY_PREFIX.replace("-", "")
+    if not t.startswith(pre):
+        raise ValueError("鍵は {} で始まる文字列です。".format(KEY_PREFIX))
+    body = t[len(pre):].upper()
+    try:
+        data = base64.b32decode(body + "=" * (-len(body) % 8))
+    except (ValueError, TypeError):
+        raise ValueError("鍵に使えない文字が含まれています (a-z と 2-7 だけです)。")
+    if len(data) != 34 or hashlib.sha256(data[:32]).digest()[:2] != data[32:]:
+        raise ValueError("鍵が正しくありません (どこかの文字が違うか、足りません)。")
+    return data[:32]
+
+
+def load_key():
+    try:
+        return parse_key(key_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def save_key(raw):
+    p = key_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(format_key(raw) + "\n")
+    if not is_windows():
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+
+
+class EncKeys:
+    def __init__(self, raw):
+        lib = crypto_lib()
+        if not lib:
+            raise RuntimeError(install_hint())
+        AESGCM, HKDF, hashes = lib
+
+        def derive(info):
+            return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(raw)
+        self.aead = AESGCM(derive(b"ccshare v1 file"))
+        self.name_key = derive(b"ccshare v1 name")
+        self.key_id = derive(b"ccshare v1 key id").hex()[:16]
+
+    def name(self, rel):
+        h = hmac.new(self.name_key, rel.encode("utf-8", "surrogateescape"), hashlib.sha256).hexdigest()[:40]
+        return "{}/{}.bin".format(h[:2], h)
+
+    def encrypt(self, rel, data):
+        r = rel.encode("utf-8", "surrogateescape")
+        payload = zlib.compress(struct.pack(">I", len(r)) + r + data, 6)
+        nonce = os.urandom(12)
+        return ENC_MAGIC + nonce + self.aead.encrypt(nonce, payload, ENC_MAGIC)
+
+    def decrypt(self, blob):
+        """(元のパス, 中身)。鍵が違う・壊れている・同期の途中で欠けているときは ValueError。"""
+        if not blob.startswith(ENC_MAGIC) or len(blob) < len(ENC_MAGIC) + 12 + 16:
+            raise ValueError("暗号文ではありません")
+        n = len(ENC_MAGIC)
+        try:
+            payload = zlib.decompress(self.aead.decrypt(blob[n:n + 12], blob[n + 12:], ENC_MAGIC))
+        except Exception:  # cryptography の InvalidTag など
+            raise ValueError("復号できません (鍵が違うか、ファイルが壊れているか、同期の途中です)")
+        size = struct.unpack(">I", payload[:4])[0]
+        rel = payload[4:4 + size].decode("utf-8", "surrogateescape")
+        return rel, payload[4 + size:]
+
+
+_keys = {}
+
+
+def enc_keys(cfg, enc=None):
+    enc = enc or store_encryption(cfg)
+    raw = load_key()
+    if raw is None:
+        raise RuntimeError("共有先は暗号化されていますが、このデバイスに鍵がありません。\n"
+                           "暗号化をオンにしたデバイスで鍵を確かめ (/session-share:encrypt key)、"
+                           "このデバイスで取り込んでください (/session-share:encrypt import)。")
+    k = _keys.get(raw)
+    if not k:
+        k = _keys[raw] = EncKeys(raw)
+    if enc and enc.get("key_id") and enc["key_id"] != k.key_id:
+        raise RuntimeError("このデバイスの鍵 (指紋 {}) は、共有先の暗号化に使った鍵 (指紋 {}) と違います。\n"
+                           "正しい鍵を取り込み直してください (/session-share:encrypt import)。".format(k.key_id, enc["key_id"]))
+    return k
+
+
+# --- 平文のコピーと暗号文の出し入れ
+
+def safe_rel(rel):
+    parts = rel.split("/")
+    return bool(rel) and not rel.startswith("/") and "\\" not in rel and ":" not in parts[0] and \
+        all(p not in ("", ".", "..") for p in parts)
+
+
+def conflict_rel(rel, tag):
+    """クラウドドライブの競合コピーを、ccshare の競合コピーの名前 (<名前> (<印>).<拡張子>) にする。"""
+    d, _s, name = rel.rpartition("/")
+    stem, dot, ext = name.partition(".")
+    return "{}{} (c{}){}{}".format(d + "/" if d else "", stem, tag, dot, ext)
+
+
+def load_plain_index(cfg, keys):
+    idx = load_json(plain_index_path(), {})
+    if idx.get("repo") != str(repo_path(cfg).resolve()) or idx.get("key_id") != keys.key_id:
+        # 共有先か鍵が変わった: 平文のコピーを作り直す (記録が無いのは暗号化をオンにした直後なので、そのまま使う)
+        if idx and plain_dir().exists():
+            shutil.rmtree(str(plain_dir()))
+        idx = {"repo": str(repo_path(cfg).resolve()), "key_id": keys.key_id, "files": {}}
+    idx.setdefault("files", {})
+    return idx
+
+
+def plain_files():
+    d = plain_dir()
+    if not d.is_dir():
+        return {}
+    out = {}
+    for f in d.rglob("*"):
+        if f.is_file() and not f.name.endswith((".ccshare-tmp", ".json.tmp")):
+            out[f.relative_to(d).as_posix()] = f
+    return out
+
+
+def enc_files(cfg):
+    d = repo_path(cfg) / ENC_DIR
+    if not d.is_dir():
+        return {}
+    return {f.relative_to(d).as_posix(): f for f in d.rglob("*")
+            if f.is_file() and not f.name.startswith(".") and not f.name.endswith(".ccshare-tmp")}
+
+
+def file_sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def decrypt_sync(cfg, quiet=False):
+    """共有先の暗号文 -> 平文のコピー。変わったものだけ復号する。戻り値: 復号できなかったファイルの数"""
+    keys = enc_keys(cfg)
+    idx = load_plain_index(cfg, keys)
+    files = idx["files"]
+    pd = plain_dir()
+    bad = 0
+    present = enc_files(cfg)
+    for name, f in sorted(present.items()):
+        stt = f.stat()
+        e = files.get(name)
+        if e and e.get("csize") == stt.st_size and e.get("cmtime") == stt.st_mtime_ns:
+            continue
+        blob = f.read_bytes()
+        ch = hashlib.sha256(blob).hexdigest()
+        if e and e.get("cipher") == ch:
+            e.update(csize=stt.st_size, cmtime=stt.st_mtime_ns)
+            continue
+        try:
+            rel, data = keys.decrypt(blob)
+        except ValueError:
+            bad += 1  # クラウドドライブで同期の途中など。次の同期でもう一度試す
+            continue
+        if not safe_rel(rel):
+            bad += 1
+            continue
+        if keys.name(rel) != name:
+            rel = conflict_rel(rel, hashlib.sha256(name.encode()).hexdigest()[:8])
+        write_bytes(pd / rel, data)
+        p = pd / rel
+        files[name] = {"path": rel, "plain": hashlib.sha256(data).hexdigest(), "psize": p.stat().st_size,
+                       "pmtime": p.stat().st_mtime_ns, "cipher": ch, "csize": stt.st_size, "cmtime": stt.st_mtime_ns}
+    # 共有先から消えたもの (ほかのデバイスが消した) は、平文のコピーからも消す
+    for name in [n for n in files if n not in present]:
+        rel = files.pop(name).get("path")
+        if rel and not any(e.get("path") == rel for e in files.values()):
+            try:
+                (pd / rel).unlink()
+            except OSError:
+                pass
+    save_json(plain_index_path(), idx)
+    if bad and not quiet:
+        print("注意: 共有先の {} 個のファイルを復号できませんでした (同期の途中なら、次の同期で取り込みます)。".format(bad))
+    return bad
+
+
+def encrypt_sync(cfg):
+    """平文のコピー -> 共有先の暗号文。変わったものだけ暗号化し、平文のコピーで消したものは共有先からも消す。"""
+    keys = enc_keys(cfg)
+    idx = load_plain_index(cfg, keys)
+    files = idx["files"]
+    by_path = {e["path"]: n for n, e in files.items() if e.get("path")}
+    ed = repo_path(cfg) / ENC_DIR
+    keep = set()
+    for rel, p in sorted(plain_files().items()):
+        name = by_path.get(rel) or keys.name(rel)
+        keep.add(name)
+        e = files.get(name)
+        stt = p.stat()
+        if e and e.get("psize") == stt.st_size and e.get("pmtime") == stt.st_mtime_ns and (ed / name).exists():
+            continue
+        h = file_sha(p)
+        if e and e.get("plain") == h and (ed / name).exists():
+            e.update(psize=stt.st_size, pmtime=stt.st_mtime_ns)
+            continue
+        blob = keys.encrypt(rel, p.read_bytes())
+        write_bytes(ed / name, blob)
+        cst = (ed / name).stat()
+        files[name] = {"path": rel, "plain": h, "psize": stt.st_size, "pmtime": stt.st_mtime_ns,
+                       "cipher": hashlib.sha256(blob).hexdigest(), "csize": cst.st_size, "cmtime": cst.st_mtime_ns}
+    for name in [n for n in files if n not in keep]:
+        files.pop(name)
+        try:
+            (ed / name).unlink()
+        except OSError:
+            pass
+    save_json(plain_index_path(), idx)
+    # 履歴の世代 (prune --squash) は、ほかのデバイスが鍵なしで読めるよう平文の ccshare.json にも書く
+    outer = load_json(repo_path(cfg) / "ccshare.json", {})
+    epoch = load_json(plain_dir() / "ccshare.json", {}).get("history_epoch")
+    if epoch and outer.get("history_epoch") != epoch:
+        outer["history_epoch"] = epoch
+        save_json(repo_path(cfg) / "ccshare.json", outer)
+
+
+def write_blockers(st):
+    for n in ENC_BLOCKERS:
+        p = st / n
+        if p.is_dir():
+            shutil.rmtree(str(p))
+        write_text(p, BLOCKER_TEXT)
+
+
+def forget_base(rel):
+    """共有先の rel を相手側の版にしたとき、前回の同期の記録を消す。次の pull で「両方で変わった」とみなされ、
+    手元の版を残したまま相手側の版を別セッション (メモリなどは .from-other-device.) として取り込むので、どちらも失わない。"""
+    m = re.match(r"^projects/([^/]+)/(sessions|memory|plans)/(.+)$", rel)
+    if not m:
+        return
+    sk, kind, rest = m.groups()
+    state = load_state()
+    if kind == "sessions":
+        sid = re.sub(r"\.jsonl(\.\d{3})?$", "", rest.split("/")[0])
+        ns, item = state["sessions"], sid
+    else:
+        ns, item = state.get(kind, {}), rest
+    changed = False
+    for k in list(ns):
+        if k.endswith("/" + item) and safe_key(k[: -len(item) - 1]) == sk:
+            ns.pop(k)
+            changed = True
+    if changed:
+        save_state(state)
+
+
+def git_blob(st, rev, path):
+    r = subprocess.run(["git", "show", "{}:{}".format(rev, path)], cwd=str(st), capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def name_status(st, a, b):
+    out = run(["git", "diff", "--name-only", "--no-renames", "-z", a, b], cwd=st).stdout
+    return set(filter(None, out.split("\0")))
+
+
+def merge_text(keys, base, ours, theirs, rel):
+    """3 つの版 (平文) を git merge-file でまとめる。まとめられなければ None。"""
+    try:
+        texts = [x.decode("utf-8") for x in (base, ours, theirs)]
+    except UnicodeDecodeError:
+        return None
+    tmp = Path(tempfile.mkdtemp(prefix="merge-", dir=str(ccshare_dir())))
+    try:
+        names = []
+        for n, t in zip(("ours", "base", "theirs"), (texts[1], texts[0], texts[2])):
+            (tmp / n).write_bytes(t.encode("utf-8"))
+            names.append(str(tmp / n))
+        r = subprocess.run(["git", "merge-file", "-p", "-q"] + names, capture_output=True)
+        if r.returncode != 0:
+            return None
+        if rel.endswith(".json"):
+            json.loads(r.stdout.decode("utf-8"))
+        return r.stdout
+    except ValueError:
+        return None
+    finally:
+        shutil.rmtree(str(tmp), ignore_errors=True)
+
+
+def enc_integrate(cfg, st, fetch=True):
+    """暗号化した共有先で、相手の変更を取り込む (git pull の代わり)。暗号文は git では混ぜられないので、
+    両方で変わったファイルは復号して混ぜ、混ぜられなければ相手側の版にして、手元の版は次の pull で別に取り込む。"""
+    if fetch:
+        run(["git", "fetch", "-q", "origin"], cwd=st, check=False)
+    branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=st, check=False).stdout.strip()
+    remote = "origin/" + (branch if branch and branch != "HEAD" else remote_default_branch(st))
+    if run(["git", "rev-parse", "--verify", "-q", remote], cwd=st, check=False).returncode != 0:
+        return
+    head = run(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=st, check=False).stdout.strip()
+    if not head:
+        run(["git", "reset", "-q", "--hard", remote], cwd=st)
+        run(["git", "branch", "-q", "--set-upstream-to=" + remote], cwd=st, check=False)
+        return
+    if run(["git", "merge-base", "--is-ancestor", remote, "HEAD"], cwd=st, check=False).returncode == 0:
+        return  # 相手側に新しいものはない
+    if run(["git", "merge-base", "--is-ancestor", "HEAD", remote], cwd=st, check=False).returncode == 0:
+        run(["git", "reset", "-q", "--hard", remote], cwd=st)  # 早送り
+        return
+    base = run(["git", "merge-base", "HEAD", remote], cwd=st).stdout.strip()
+    ours = name_status(st, base, head)
+    theirs = name_status(st, base, remote)
+    run(["git", "reset", "-q", "--hard", remote], cwd=st)
+    keys = None
+    kept = 0
+    try:
+        remote_enc = json.loads((git_blob(st, remote, "ccshare.json") or b"{}").decode("utf-8")).get("encryption")
+    except ValueError:
+        remote_enc = None
+    for path in sorted(ours):
+        if path.startswith(ENC_DIR + "/") and not remote_enc:
+            # ほかのデバイスが暗号化をやめていた: 暗号文は戻さず、手元の ~/.claude から次の push で平文で送り直す
+            mine = git_blob(st, head, path)
+            try:
+                keys = keys or enc_keys(cfg)
+                forget_base(keys.decrypt(mine)[0]) if mine else None
+            except (ValueError, RuntimeError):
+                pass
+            continue
+        if not path.startswith(ENC_DIR + "/"):
+            # 暗号化する前の平文の変更 (まだ送っていなかったもの)。手元の ~/.claude から次の push で送り直す
+            if path.startswith("projects/"):
+                forget_base(path)
+            continue
+        mine = git_blob(st, head, path)
+        if path not in theirs:
+            if mine is None:
+                run(["git", "rm", "-q", "--ignore-unmatch", "--", path], cwd=st, check=False)
+            else:
+                write_bytes(st / path, mine)
+            continue
+        other = git_blob(st, remote, path)
+        if mine is None or mine == other:
+            continue  # 手元で消した / 同じ: 相手側のまま
+        if other is None:
+            write_bytes(st / path, mine)  # 相手側で消したが手元で書き換えた: 手元の版を残す
+            continue
+        keys = keys or enc_keys(cfg)
+        try:
+            rel, o = keys.decrypt(mine)
+            _rel, t = keys.decrypt(other)
+            bb = git_blob(st, base, path)
+            b = keys.decrypt(bb)[1] if bb else b""
+        except ValueError:
+            continue
+        merged = merge_text(keys, b, o, t, rel)
+        if merged is not None:
+            write_bytes(st / path, keys.encrypt(rel, merged))
+        else:
+            forget_base(rel)
+            kept += 1
+    run(["git", "add", "-A", "--", ENC_DIR], cwd=st, check=False)
+    if run(["git", "diff", "--cached", "--name-only"], cwd=st).stdout.strip():
+        run(["git", "commit", "-q", "-m", "ccshare: sync"], cwd=st)
+    if kept:
+        print("注意: {} 個のファイルがほかのデバイスでも同時に更新されていました。相手側の版を共有先に残し、"
+              "手元の版は次の pull で別のセッション (またはファイル) として取り込みます。".format(kept))
 
 
 # ---------------------------------------------------------------- 作業フォルダ
@@ -1757,7 +2290,7 @@ def git_env_args(args):
     return out
 
 
-STORE_DATA = ("config", "projects", "ccshare.json", "mcp.json")
+STORE_DATA = ("config", "projects", "ccshare.json", "mcp.json", ENC_DIR)
 
 
 def cmd_init(args):
@@ -1971,7 +2504,14 @@ def cmd_setup(args):
             init.backend, init.store = "folder", t
         cmd_init(init)
         cfg = load_config()
-        store_fetch(cfg)
+        try:
+            store_fetch(cfg)
+        except RuntimeError as e:
+            # 暗号化した共有先で、このデバイスに鍵がまだない
+            print(str(e))
+            if not args.no_auto:
+                cmd_auto(argparse.Namespace(state="on"))
+            return
         sync = argparse.Namespace(project=None, all=False, no_settings=False, quiet_hook=False)
         projects = store_path(cfg) / "projects"
         if store_config_empty(cfg) and not (projects.is_dir() and any(projects.iterdir())):
@@ -2098,13 +2638,20 @@ def session_last_time(f):
 
 def cmd_status(args):
     cfg = load_config()
-    st = store_path(cfg)
     print("デバイス: {} ({})".format(cfg["device"], os_name()))
     print("ストア:   {} [{}]".format(cfg["store"], cfg.get("backend")))
+    enc = store_encryption(cfg)
+    print("暗号化:   {}".format(("オン (鍵の指紋 {}{})".format(enc.get("key_id"), "" if load_key() else ", このデバイスに鍵なし"))
+                              if enc else "オフ"))
+    if enc and not load_key():
+        print("このデバイスに鍵がないため、共有先の中身は表示できません (/session-share:encrypt import で取り込めます)。")
+        return
+    st = store_path(cfg)
     print("Claude:   {}".format(claude_dir()))
     print("秘密情報: {}".format({"mask": "伏せ字にして送る", "warn": "警告のみ", "block": "含むセッションは送らない"}[secret_mode(cfg)]))
-    total = dir_size(st)
-    print("共有先の手元コピー: {} (うち git の履歴 {})".format(human(total), human(dir_size(st / ".git"))))
+    repo = repo_path(cfg)
+    total = dir_size(repo)
+    print("共有先の手元コピー: {} (うち git の履歴 {})".format(human(total), human(dir_size(repo / ".git"))))
     print("セッションと一緒に共有: " + ", ".join("{} {}".format(k, "オン" if v else "オフ") for k, v in linked_items(cfg).items()))
     projects, sessions = exclusions(cfg)
     for key, root in cfg.get("projects", {}).items():
@@ -2322,9 +2869,10 @@ def cmd_prune(args):
           if args.older_than is not None else "古いセッションの整理はしません。")
     for pd, f, size in targets[:50]:
         print("  {}  {}  {}".format(pd.name, f.stem, human(size)))
+    repo = repo_path(cfg)
     if args.squash:
         print("git の履歴を作り直します (現在 {})。他のデバイスは次の同期で自動的に合わせます。".format(
-            human(dir_size(st / ".git"))))
+            human(dir_size(repo / ".git"))))
     if args.dry_run:
         print("(確認のみ。実行するには --dry-run を外してください)")
         return
@@ -2342,17 +2890,23 @@ def cmd_prune(args):
         opts["history_epoch"] = str(uuid.uuid4())
         save_json(st / "ccshare.json", opts)
         store_commit(cfg, "ccshare: new history epoch")
-        new = run(["git", "commit-tree", "HEAD^{tree}", "-m",
-                   "ccshare: squashed history ({}, {})".format(device_id(cfg), now())], cwd=st).stdout.strip()
-        run(["git", "reset", "-q", "--hard", new], cwd=st)
-        if store_has_remote(st):
-            r = run(["git", "push", "-q", "--force", "-u", "origin", "HEAD"], cwd=st, check=False)
-            if r.returncode != 0:
-                sys.exit("ccshare: 作り直した履歴の push に失敗しました (ブランチ保護で強制 push が禁止されていないか確認):\n"
-                         + r.stderr.strip())
-        run(["git", "reflog", "expire", "--expire=now", "--all"], cwd=st, check=False)
-        run(["git", "gc", "-q", "--prune=now"], cwd=st, check=False)
-        print("履歴を作り直しました。手元のコピー: {}".format(human(dir_size(st))))
+        squash_history(cfg, "ccshare: squashed history" if store_encryption(cfg)
+                       else "ccshare: squashed history ({}, {})".format(device_id(cfg), now()))
+
+
+def squash_history(cfg, message):
+    """git の履歴を今の中身 1 つのコミットにまとめ、共有先へ強制 push する (元に戻せない)。"""
+    repo = repo_path(cfg)
+    new = run(["git", "commit-tree", "HEAD^{tree}", "-m", message], cwd=repo).stdout.strip()
+    run(["git", "reset", "-q", "--hard", new], cwd=repo)
+    if store_has_remote(repo):
+        r = run(["git", "push", "-q", "--force", "-u", "origin", "HEAD"], cwd=repo, check=False)
+        if r.returncode != 0:
+            sys.exit("ccshare: 作り直した履歴の push に失敗しました (ブランチ保護で強制 push が禁止されていないか確認):\n"
+                     + r.stderr.strip())
+    run(["git", "reflog", "expire", "--expire=now", "--all"], cwd=repo, check=False)
+    run(["git", "gc", "-q", "--prune=now"], cwd=repo, check=False)
+    print("履歴を作り直しました。手元のコピー: {}".format(human(dir_size(repo))))
 
 
 # ---------------------------------------------------------------- 選択式の切り替え (/session-share:choose)
@@ -3215,6 +3769,221 @@ def cmd_update(args):
         print(msg)
 
 
+def self_command():
+    """このスクリプトを手で実行するときのコマンド (案内用)。"""
+    return '{} "{}"'.format("py -3" if is_windows() else "python3", Path(__file__).resolve())
+
+
+def encryption_status(cfg):
+    enc = store_encryption(cfg) if cfg else None
+    raw = load_key()
+    lib = bool(crypto_lib())
+    out = {"on": bool(enc), "key_id": enc.get("key_id") if enc else None, "has_key": raw is not None,
+           "key_matches": None, "library": lib, "setup": bool(cfg), "backend": cfg.get("backend") if cfg else None}
+    if raw is not None and lib:
+        mine = EncKeys(raw).key_id
+        out["my_key_id"] = mine
+        if enc:
+            out["key_matches"] = mine == enc.get("key_id")
+    return out
+
+
+ENC_SCOPE = """暗号化するもの: セッションの本文・題名、作業フォルダのキー (リポジトリの URL) とパス、セクション名、
+  メモリ、プラン、スナップショット、MCP の設定、共有する設定 (config/)、共有の設定 (除外・選択など)、ファイルの名前
+暗号化しないもの: 暗号化していること・鍵の指紋・履歴の世代 (ccshare.json)、ファイルの数とおおよその大きさ、
+  更新した日時 (git のコミット日時、またはクラウドドライブの更新日時)、git のコミットの作者 (各デバイスの git の設定)"""
+
+
+def print_key_guide(new_key):
+    print("")
+    print("鍵: {} (このデバイスだけに保存しています。共有先には置いていません)".format(key_path()))
+    if sys.stdout.isatty():
+        print("  " + format_key(load_key()))
+    else:
+        print("  鍵の文字列は、ここには表示しません。設定画面 (/session-share-settings) の「暗号化」タブか、")
+        print("  ご自身のターミナルで次を実行すると表示できます:")
+        print("    {} encrypt key".format(self_command()))
+    print("ほかのデバイスでは、プラグインを 0.17.0 以降に更新してから、この鍵を取り込んでください")
+    print("  (設定画面の「暗号化」タブ、または ターミナルで `{} encrypt import`)。".format(self_command()))
+    if new_key:
+        print("鍵をなくすと、共有先のデータはだれにも (あなたにも) 読めなくなります。パスワード管理アプリなどに控えてください。")
+
+
+def cmd_encrypt(args):
+    a = args.action or "status"
+    cfg = load_json(ccshare_dir() / "config.json", None)
+    if a == "install":
+        sys.exit(0 if install_crypto() else 1)
+    if a == "status":
+        st = encryption_status(cfg)
+        if args.json:
+            print(json.dumps(st, ensure_ascii=False))
+            return
+        print("暗号化: {}".format("オン" if st["on"] else "オフ"))
+        if st["on"]:
+            print("  共有先の鍵の指紋: {}".format(st["key_id"]))
+        print("  このデバイスの鍵: {}".format(
+            "なし" if not st["has_key"] else
+            "あり (指紋 {})".format(st.get("my_key_id")) + ("" if st["key_matches"] is not False else " ※共有先の鍵と違います")
+            if st["library"] else "あり"))
+        if not st["library"]:
+            print("  " + install_hint().replace("\n", "\n  "))
+        print(ENC_SCOPE)
+        return
+    if a == "key":
+        raw = load_key()
+        if raw is None:
+            sys.exit("ccshare: このデバイスには鍵がありません。")
+        if args.file:
+            p = Path(args.file).expanduser()
+            write_text(p, format_key(raw) + "\n")
+            if not is_windows():
+                os.chmod(p, 0o600)
+            print("鍵を {} に書き出しました。渡し終えたら消してください。".format(p))
+        elif sys.stdout.isatty() or args.show:
+            print(format_key(raw))
+        else:
+            print_key_guide(False)
+        return
+    if a == "import":
+        if args.file and args.file != "-":
+            text = read_text(Path(args.file).expanduser())
+        elif args.file == "-" or not sys.stdin.isatty():
+            text = sys.stdin.read()
+        else:
+            import getpass
+            text = getpass.getpass("鍵 (ccsk1-...): ")
+        try:
+            raw = parse_key(text)
+        except ValueError as e:
+            sys.exit("ccshare: {}".format(e))
+        if not crypto_lib() and not install_crypto():
+            sys.exit(1)
+        kid = EncKeys(raw).key_id
+        enc = store_encryption(cfg) if cfg else None
+        if enc and enc.get("key_id") != kid:
+            sys.exit("ccshare: この鍵 (指紋 {}) は、共有先の暗号化に使った鍵 (指紋 {}) と違います。".format(kid, enc.get("key_id")))
+        save_key(raw)
+        print("鍵を保存しました (指紋 {}): {}".format(kid, key_path()))
+        if cfg:
+            try:
+                store_fetch(cfg)
+            except (RuntimeError, SystemExit) as e:
+                print(str(e))
+                return
+            if store_encryption(cfg):
+                print("共有先を復号できました。/session-share:pull (または設定画面の「取り込み」) で取り込めます。")
+        return
+    if not cfg:
+        sys.exit("ccshare: 未初期化です。先に初期設定 (/session-share:setup) を行ってください。")
+    if not crypto_lib() and not install_crypto():
+        sys.exit(1)
+    if a == "on":
+        encrypt_on(cfg, args)
+    elif a == "off":
+        encrypt_off(cfg)
+
+
+PLAIN_DATA = ("config", "projects", "ccshare.json", "mcp.json")
+
+
+def encrypt_on(cfg, args):
+    store_fetch(cfg)
+    repo = repo_path(cfg)
+    if store_encryption(cfg):
+        print("共有先はすでに暗号化しています (鍵の指紋 {})。".format(store_encryption(cfg).get("key_id")))
+        if args.squash:
+            squash_after_encrypt(cfg)
+        return
+    raw = load_key()
+    new_key = raw is None
+    if new_key:
+        raw = os.urandom(32)
+        save_key(raw)
+    keys = EncKeys(raw)
+    # いまの平文を、このデバイスの平文のコピーへ移す
+    pd = plain_dir()
+    if pd.exists():
+        shutil.rmtree(str(pd))
+    try:
+        plain_index_path().unlink()
+    except OSError:
+        pass
+    pd.mkdir(parents=True)
+    for n in PLAIN_DATA:
+        src = repo / n
+        if src.is_dir():
+            shutil.copytree(str(src), str(pd / n))
+            shutil.rmtree(str(src))
+        elif src.is_file():
+            shutil.copy2(str(src), str(pd / n))
+            src.unlink()
+    outer = {"encryption": {"format": ENC_FORMAT, "cipher": "AES-256-GCM", "key_id": keys.key_id, "since": now()},
+             "note": BLOCKER_TEXT.strip()}
+    epoch = load_json(pd / "ccshare.json", {}).get("history_epoch")
+    if epoch:
+        outer["history_epoch"] = epoch
+    save_json(repo / "ccshare.json", outer)
+    _enc_cache.clear()
+    store_commit(cfg, "ccshare: encrypt")
+    n = len(enc_files(cfg))
+    print("共有先を暗号化しました (ファイル {} 個, 鍵の指紋 {})。".format(n, keys.key_id))
+    print(ENC_SCOPE)
+    print_key_guide(new_key)
+    if args.squash:
+        squash_after_encrypt(cfg)
+    elif git_store(cfg):
+        print("")
+        print("注意: git の過去の履歴には、暗号化する前の平文が残っています。消すには履歴を作り直してください")
+        print("  (/session-share:encrypt on --squash。元に戻せません。ほかのデバイスは次の同期で自動的に合わせます)。")
+    else:
+        print("")
+        print("注意: クラウドドライブのごみ箱や版の履歴に、暗号化する前のファイルが残っていることがあります。"
+              "必要ならドライブ側で削除してください。")
+
+
+def squash_after_encrypt(cfg):
+    if not git_store(cfg):
+        print("クラウドドライブの共有先には git の履歴がないので、作り直すものはありません。")
+        return
+    opts = load_json(plain_dir() / "ccshare.json", {})
+    opts["history_epoch"] = str(uuid.uuid4())
+    save_json(plain_dir() / "ccshare.json", opts)
+    store_commit(cfg, "ccshare: new history epoch")
+    squash_history(cfg, "ccshare: squashed history")
+    print("暗号化する前の平文の履歴を、共有先から外しました。GitHub などでは、参照されなくなった古いコミットが"
+          "しばらくサーバに残ることがあります。完全に消すには、リポジトリを作り直してください。")
+
+
+def encrypt_off(cfg):
+    store_fetch(cfg)
+    repo = repo_path(cfg)
+    if not store_encryption(cfg):
+        print("共有先は暗号化していません。")
+        return
+    pd = plain_dir()
+    for n in (ENC_DIR,) + ENC_BLOCKERS + ("ccshare.json",):
+        p = repo / n
+        if p.is_dir():
+            shutil.rmtree(str(p))
+        elif p.exists():
+            p.unlink()
+    for n in PLAIN_DATA:
+        src = pd / n
+        if src.is_dir():
+            shutil.copytree(str(src), str(repo / n))
+        elif src.is_file():
+            shutil.copy2(str(src), str(repo / n))
+    shutil.rmtree(str(pd), ignore_errors=True)
+    try:
+        plain_index_path().unlink()
+    except OSError:
+        pass
+    _enc_cache.clear()
+    store_commit(cfg, "ccshare: decrypt")
+    print("暗号化をやめ、共有先を平文に戻しました。鍵 ({}) はこのデバイスに残しています。".format(key_path()))
+
+
 def cmd_apply(args):
     """選んだ変更をまとめて反映する。JSON は引数か標準入力 (-) で渡す:
     {"items": {名前: 共有するか}, "projects": {キー: 除外するか}, "sessions": [{"key", "id", "excluded"}]}"""
@@ -3357,6 +4126,15 @@ def main():
     a.add_argument("--force", action="store_true", help="前の結果を使わずに確かめ直す")
     a.add_argument("--json", action="store_true", help="結果を JSON で出す (設定画面用)")
     a.set_defaults(fn=cmd_update)
+
+
+    a = sp.add_parser("encrypt", help="共有先の暗号化 (status / on / off / key / import / install)")
+    a.add_argument("action", nargs="?", choices=["status", "on", "off", "key", "import", "install"])
+    a.add_argument("--squash", action="store_true", help="on: 暗号化する前の平文が残る git の履歴を作り直す (元に戻せない)")
+    a.add_argument("--file", help="key: 鍵を書き出すファイル / import: 鍵を読むファイル (- で標準入力)")
+    a.add_argument("--show", action="store_true", help=argparse.SUPPRESS)
+    a.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    a.set_defaults(fn=cmd_encrypt)
     a = sp.add_parser("auto", help="起動時 pull / 終了時 push の自動化 (このデバイス)")
     a.add_argument("state", nargs="?", choices=["on", "off"])
     a.set_defaults(fn=cmd_auto)

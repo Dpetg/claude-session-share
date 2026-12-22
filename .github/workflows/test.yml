@@ -20,6 +20,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # tests/encrypt.sh が古い版の ccshare.py を取り出す
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -34,6 +36,8 @@ jobs:
       - run: bash tests/local.sh
       - run: bash tests/pull.sh
       - run: bash tests/open.sh
+      - run: python -m pip install cryptography
+      - run: bash tests/encrypt.sh
       - run: bash tests/update.sh
   settings-pane:
     runs-on: ubuntu-latest
