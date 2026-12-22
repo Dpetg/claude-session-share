@@ -11,18 +11,32 @@ const STATE = {
     { name: 'mcp', on: false, desc: 'MCP サーバの設定' },
   ],
   projects: [
-    { key: 'example.com/me/demo', root: '/w/demo', excluded: false, shared: 2, size: '1 KB', excluded_sessions: 0 },
-    { key: 'example.com/me/notes', root: null, excluded: true, shared: 0, size: '0 B', excluded_sessions: 0 },
+    { key: 'example.com/me/demo', root: '/w/demo', linked: true, local: 2, mode: 'all', selected: 0, excluded: false, shared: 2, size: '1 KB', excluded_sessions: 1 },
+    { key: 'example.com/me/local', root: '/w/local', linked: false, local: 2, mode: 'none', selected: 0, excluded: false, shared: 0, size: '0 B', excluded_sessions: 0 },
+    { key: 'example.com/me/notes', root: null, linked: false, local: 0, mode: 'none', selected: 0, excluded: true, shared: 0, size: '0 B', excluded_sessions: 0 },
   ],
 }
-const SESSIONS = {
-  key: 'example.com/me/demo',
-  root: '/w/demo',
-  total: 2,
-  sessions: [
-    { id: 's2-aaaaaaaa', title: '請求データの取り込み', last: '2026-12-02 10:00', local: true, shared: true, excluded: false, size: '1 KB' },
-    { id: 's1-bbbbbbbb', title: '見積書の改修', last: '2026-12-01 10:00', local: true, shared: false, excluded: true, size: '2 KB' },
-  ],
+const SESSIONS: Record<string, unknown> = {
+  'example.com/me/demo': {
+    key: 'example.com/me/demo',
+    root: '/w/demo',
+    mode: 'all',
+    total: 2,
+    sessions: [
+      { id: 's2-aaaaaaaa', title: '請求データの取り込み', last: '2026-12-02 10:00', local: true, shared: true, excluded: false, on: true, size: '1 KB' },
+      { id: 's1-bbbbbbbb', title: '見積書の改修', last: '2026-12-01 10:00', local: true, shared: false, excluded: true, on: false, size: '2 KB' },
+    ],
+  },
+  'example.com/me/local': {
+    key: 'example.com/me/local',
+    root: '/w/local',
+    mode: 'none',
+    total: 2,
+    sessions: [
+      { id: 'l2-cccccccc', title: 'まだ共有していない会話 2', last: '2026-12-04 10:00', local: true, shared: false, excluded: false, on: false, size: '1 KB' },
+      { id: 'l1-dddddddd', title: 'まだ共有していない会話 1', last: '2026-12-03 10:00', local: true, shared: false, excluded: false, on: false, size: '1 KB' },
+    ],
+  },
 }
 
 const PANE = {
@@ -58,7 +72,8 @@ function stubs(
     }
     const args = e.argv.slice(e.argv.findIndex((a: string) => a.endsWith('ccshare.py')) + 1)
     if (args[0] === 'apply') return { value: applyResult }
-    const out = args.includes('--project') ? SESSIONS : STATE
+    const i = args.indexOf('--project')
+    const out = i >= 0 ? SESSIONS[args[i + 1]] : STATE
     return { value: { exitCode: 0, stdout: JSON.stringify(out), stderr: '' } }
   })
 }
@@ -92,6 +107,7 @@ test('項目・プロジェクト・会話を切り替えて、まとめて保�
   expect(await ui.find({ key: 'session-s2-aaaaaaaa' })).toBeUndefined()
   await ui.press({ key: 'session-s1-bbbbbbbb' })
   expect(await ui.find({ type: 'Text', text: '未保存の変更 3 件' })).toBeDefined()
+  expect(await ui.find({ key: 'session-s1-bbbbbbbb', text: /☑ 見積書の改修/ })).toBeDefined()
 
   await ui.press({ key: 'save' })
   await tick()
@@ -99,8 +115,9 @@ test('項目・プロジェクト・会話を切り替えて、まとめて保�
   expect(apply).toBeDefined()
   expect(JSON.parse(apply!.stdin!)).toEqual({
     items: { 'file-history': true },
-    projects: { 'example.com/me/notes': false },
-    sessions: [{ key: 'example.com/me/demo', id: 's1-bbbbbbbb', excluded: false }],
+    projects: { 'example.com/me/notes': 'all' },
+    sessions: [{ key: 'example.com/me/demo', id: 's1-bbbbbbbb', share: true }],
+    roots: { 'example.com/me/demo': '/w/demo' },
   })
   await ui.press({ key: 'tab-items' })
   expect(await ui.find({ type: 'Text', text: '保存しました。全デバイスに反映されます。' })).toBeDefined()
@@ -147,4 +164,57 @@ test('Python が無ければ、試した呼び方と一緒に知らせる', asyn
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /Python 3.8 以上が見つかりません。.*python3: Python/ })).toBeDefined()
   expect(calls.some((c) => c.argv.some((a) => a.endsWith('ccshare.py')))).toBe(false)
+})
+
+test('このデバイスのまだ共有していないプロジェクトから、会話を選んで共有する', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-projects' })
+  expect(await ui.find({ key: 'project-example.com/me/local', text: /\[ \] example.com\/me\/local/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /共有していません · \/w\/local · このデバイスの会話 2 件/ })).toBeDefined()
+
+  await ui.press({ key: 'tab-sessions' })
+  await ui.select({ key: 'project', value: 'example.com/me/local' })
+  await tick()
+  await ui.press({ key: 'tab-sessions' })
+  expect(await ui.find({ type: 'Text', text: /チェックを付けた会話だけを共有します/ })).toBeDefined()
+  expect(await ui.find({ key: 'session-l1-dddddddd', text: /\[ \] まだ共有していない会話 1/ })).toBeDefined()
+  await ui.press({ key: 'session-l1-dddddddd' })
+  expect(await ui.find({ key: 'session-l1-dddddddd', text: /\[x\] まだ共有していない会話 1/ })).toBeDefined()
+
+  await ui.press({ key: 'tab-projects' })
+  expect(await ui.find({ key: 'project-example.com/me/local', text: /\[-\] example.com\/me\/local/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '未保存の変更 1 件' })).toBeDefined()
+
+  await ui.press({ key: 'save' })
+  await tick()
+  const apply = calls.find((c) => c.argv.includes('apply'))
+  expect(JSON.parse(apply!.stdin!)).toEqual({
+    items: {},
+    projects: {},
+    sessions: [{ key: 'example.com/me/local', id: 'l1-dddddddd', share: true }],
+    roots: { 'example.com/me/local': '/w/local' },
+  })
+})
+
+test('プロジェクトごと共有にすると、その会話はすべてチェックが付く', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-share-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-projects' })
+  await ui.press({ key: 'project-example.com/me/local' })
+  expect(await ui.find({ key: 'project-example.com/me/local', text: /\[x\] example.com\/me\/local/ })).toBeDefined()
+  await ui.press({ key: 'tab-sessions' })
+  await ui.select({ key: 'project', value: 'example.com/me/local' })
+  await tick()
+  await ui.press({ key: 'tab-sessions' })
+  expect(await ui.find({ key: 'session-l2-cccccccc', text: /\[x\]/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '未保存の変更 1 件' })).toBeDefined()
 })
