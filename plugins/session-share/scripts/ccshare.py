@@ -2432,7 +2432,7 @@ def apply_changes(cfg, body):
         msgs.append(set_excluded(cfg, opts, s["key"], sid, bool(s.get("excluded")), root=root))
     if msgs:
         save_json(store_path(cfg) / "ccshare.json", opts)
-        store_commit(cfg, "ccshare: choose from {}".format(device_id(cfg)))
+        store_commit(cfg, "ccshare: settings from {}".format(device_id(cfg)))
     return msgs
 
 
