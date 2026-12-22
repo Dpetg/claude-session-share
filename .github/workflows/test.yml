@@ -28,3 +28,5 @@ jobs:
       - run: bash tests/large.sh
       - run: bash tests/setup.sh
       - run: bash tests/folder.sh
+      - run: bash tests/linked.sh
+      - run: bash tests/choose.sh

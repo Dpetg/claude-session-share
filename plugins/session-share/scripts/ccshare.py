@@ -14,6 +14,12 @@
       projects/<key>/sessions/<id>.jsonl.001, .002 ...
                                            40MB を超える会話は行単位で分割して置く
       projects/<key>/sessions/<id>/        サブエージェント等の付随ファイル
+      projects/<key>/memory/               プロジェクトの自動メモリ
+      projects/<key>/plans/                会話で作ったプラン (プランモード) のファイル
+      projects/<key>/file-history/<id>/    会話の編集前スナップショット (チェックポイントの復元用, 任意)
+      projects/<key>/mcp.json              このプロジェクトだけの MCP サーバ (local スコープ, 秘密情報は除く, 任意)
+      mcp.json                             全プロジェクト共通の MCP サーバ (user スコープ, 秘密情報は除く, 任意)
+      ccshare.json                         全デバイス共通のオプション (秘密情報の扱い・除外・共有する項目)
 
 ローカル設定 (同期しない): ~/.ccshare/config.json, ~/.ccshare/state.json
 """
@@ -43,6 +49,11 @@ CONFIG_ITEMS = ["settings.json", "CLAUDE.md", "keybindings.json",
                 "agents", "commands", "skills", "output-styles", "hooks"]
 # 追加で共有できる (Claude Code が既定では作らない) もの。`ccshare.py items add <名前>` で有効化する
 OPTIONAL_ITEMS = ["rules"]
+# 単純なコピーではなく、会話やプロジェクトに結び付けて共有するもの。値は既定でオンかどうか
+#   plans:        プランモードで作ったプラン (~/.claude/plans/<slug>.md)。会話と一緒に送る
+#   file-history: 編集前のスナップショット (~/.claude/file-history/<会話ID>/)。別デバイスでもチェックポイントを戻せる
+#   mcp:          ~/.claude.json の MCP サーバ設定 (user / local スコープ)。環境変数・ヘッダの値などの秘密は送らない
+LINKED_ITEMS = {"plans": True, "file-history": False, "mcp": False}
 # 認証情報や端末固有のデータなので共有しない
 NEVER_ITEMS = [".credentials.json", "settings.local.json", "projects", "sessions", "session-env",
                "shell-snapshots", "statsig", "todos", "ide", "file-history", "backups", "plugins"]
@@ -187,7 +198,9 @@ class PathMapper:
         if isinstance(obj, list):
             return [self.walk(x, fn) for x in obj]
         if isinstance(obj, dict):
-            return {k: self.walk(v, fn, k) for k, v in obj.items()}
+            # キーがパスのこともある (file-history-snapshot の trackedFileBackups 等)
+            return {(fn(k) if isinstance(k, str) and ("/" in k or "\\" in k or "{{CCSHARE_" in k) else k):
+                    self.walk(v, fn, k) for k, v in obj.items()}
         return obj
 
 
@@ -211,9 +224,12 @@ def read_text(p):
 def write_text(p, s):
     """書きかけのファイルをクラウドドライブ等に拾われないよう、一時ファイルに書いてから置き換える。
     中身が同じなら書かない (クラウドドライブで無駄なアップロードが起きないように)。"""
+    write_bytes(p, s.encode("utf-8", "surrogateescape"))
+
+
+def write_bytes(p, data):
     p = Path(p)
     p.parent.mkdir(parents=True, exist_ok=True)
-    data = s.encode("utf-8", "surrogateescape")
     try:
         if p.stat().st_size == len(data) and p.read_bytes() == data:
             return
@@ -523,7 +539,7 @@ def store_commit(cfg, message):
             not run(["git", "ls-remote", "--heads", "origin"], cwd=st, check=False).stdout.strip():
         run(["git", "update-ref", "-d", "HEAD"], cwd=st)  # 共有先が空: 最初のコミットから作り直す
     # ccshare が書くものだけをコミットする (tools/ など手で編集したものは巻き込まない)
-    paths = [p for p in ("config", "projects", "ccshare.json") if (st / p).exists()]
+    paths = [p for p in STORE_DATA if (st / p).exists() or run(["git", "ls-files", "--", p], cwd=st).stdout.strip()]
     if paths:
         run(["git", "add", "-A", "--"] + paths, cwd=st)
     staged = run(["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=AM"], cwd=st).stdout.split("\0")
@@ -599,6 +615,15 @@ def find_project(cfg, path=None):
     return None, None
 
 
+def default_project_key(path=None):
+    """未リンクのディレクトリを登録するときに使うキー (git remote、無ければフォルダ名)。git の外なら None。"""
+    path = Path(path or os.getcwd()).resolve()
+    top = run(["git", "rev-parse", "--show-toplevel"], cwd=path, check=False).stdout.strip()
+    if not top:
+        return None
+    return git_remote_key(top) or Path(top).resolve().name
+
+
 def link_project(cfg, path, key=None, quiet=False):
     path = str(Path(path).resolve())
     key = key or git_remote_key(path) or Path(path).name
@@ -618,21 +643,30 @@ def auto_link(cfg, path=None):
     """カレントディレクトリが未リンクなら、git remote が一致するストア上のプロジェクトに自動でリンクする。"""
     key, root = find_project(cfg, path)
     if key:
-        return key, root
+        return (None, None) if project_excluded(cfg, key) else (key, root)
     path = Path(path or os.getcwd()).resolve()
     top = run(["git", "rev-parse", "--show-toplevel"], cwd=path, check=False).stdout.strip()
     if not top:
         return None, None
     rk = git_remote_key(top)
-    if rk and (store_path(cfg) / "projects" / safe_key(rk)).is_dir():
+    if rk and not project_excluded(cfg, rk) and (store_path(cfg) / "projects" / safe_key(rk)).is_dir():
         link_project(cfg, top, rk)
         return rk, str(Path(top).resolve())
     return None, None
 
 
 def target_projects(cfg, args):
+    excluded = exclusions(cfg)[0]
     if getattr(args, "all", False):
-        return list(cfg.get("projects", {}).items())
+        skipped = [k for k in cfg.get("projects", {}) if k in excluded]
+        if skipped:
+            print("同期から除外しているプロジェクト: {}".format(", ".join(skipped)))
+        return [(k, r) for k, r in cfg.get("projects", {}).items() if k not in excluded]
+    here, _r = find_project(cfg, getattr(args, "project", None))
+    here = here or default_project_key(getattr(args, "project", None))
+    if here in excluded:
+        print("このプロジェクト ({}) は同期から除外しています (戻すには include project)。".format(here))
+        return []
     key, root = auto_link(cfg, getattr(args, "project", None))
     if not key and args.cmd == "push":
         # 初めて push するプロジェクトは自動で登録する
@@ -838,59 +872,52 @@ def memory_dir(root):
     return claude_dir() / "projects" / encode_project_dir(root) / "memory"
 
 
-def push_memory(cfg, state, key, root):
-    src = memory_dir(root)
-    st = store_path(cfg) / "projects" / safe_key(key) / "memory"
-    if not src.is_dir():
-        return 0, []
-    mapper = PathMapper(root)
+def push_files(cfg, state, ns, key, files, st_dir, mapper):
+    """テキストファイルを共有先へ送る (3-way: 前回の同期時のハッシュを state[ns] に持つ)。
+    files: {相対パス: 手元のパス}。戻り値: (送った数, 両方で変わっていて送らなかったもの)"""
     mode = secret_mode(cfg)
-    mem = state.setdefault("memory", {})
+    base = state.setdefault(ns, {})
     pushed, conflicts = 0, []
-    for f in sorted(src.rglob("*")):
-        if not f.is_file():
-            continue
-        rel = str(f.relative_to(src)).replace("\\", "/")
-        if ".from-other-device." in f.name:
-            continue  # 競合時に置いた相手側の版は、このデバイスで確認するためのもの
+    for rel, f in sorted(files.items()):
         filt = SecretFilter(mode)
         local = filt(mapper.to_store(read_text(f)))
         if filt.found and mode == "block":
             continue
-        L, dst = sha(local), st / rel
+        L, dst = sha(local), st_dir / rel
         S = sha(read_text(dst)) if dst.exists() else None
-        B = mem.get(state_key(key, rel))
+        B = base.get(state_key(key, rel))
         if S == L:
-            mem[state_key(key, rel)] = L
+            base[state_key(key, rel)] = L
         elif S is None or S == B:
             write_text(dst, local)
-            mem[state_key(key, rel)] = L
+            base[state_key(key, rel)] = L
             pushed += 1
         elif L != B:
             conflicts.append(rel)
     return pushed, conflicts
 
 
-def pull_memory(cfg, state, key, root):
-    st = store_path(cfg) / "projects" / safe_key(key) / "memory"
-    if not st.is_dir():
+def pull_files(cfg, state, ns, key, st_dir, dst_root, mapper, only=None):
+    """共有先のテキストファイルを手元に取り込む。両方で変わっていたら相手側の版を <名前>.from-other-device.<拡張子> に置く。
+    only: 取り込む相対パスを絞る関数"""
+    if not st_dir.is_dir():
         return 0, []
-    dst_root = memory_dir(root)
-    mapper = PathMapper(root)
     filt = SecretFilter(secret_mode(cfg))
-    mem = state.setdefault("memory", {})
+    base = state.setdefault(ns, {})
     pulled, conflicts = 0, []
-    for f in sorted(st.rglob("*")):
-        if not f.is_file():
+    for f in sorted(st_dir.rglob("*")):
+        if not f.is_file() or f.name.endswith(".ccshare-tmp"):
             continue
-        rel = str(f.relative_to(st)).replace("\\", "/")
+        rel = str(f.relative_to(st_dir)).replace("\\", "/")
+        if only and not only(rel):
+            continue
         stored = read_text(f)
-        S, B = sha(stored), mem.get(state_key(key, rel))
-        dst = dst_root / rel
+        S, B = sha(stored), base.get(state_key(key, rel))
+        dst = Path(dst_root) / rel
         if dst.exists():
             L = sha(filt(mapper.to_store(read_text(dst))))
             if L == S:
-                mem[state_key(key, rel)] = S
+                base[state_key(key, rel)] = S
                 continue
             if S == B:
                 continue  # 手元の方が新しい
@@ -898,36 +925,435 @@ def pull_memory(cfg, state, key, root):
                 # 両方で書き換わっている: 相手側の版を隣に置き、手元はそのまま残す
                 other = dst.with_name(dst.stem + ".from-other-device" + dst.suffix)
                 write_text(other, mapper.to_local(stored))
-                mem[state_key(key, rel)] = S
+                base[state_key(key, rel)] = S
                 conflicts.append(str(other.name))
                 continue
         write_text(dst, mapper.to_local(stored))
-        mem[state_key(key, rel)] = S
+        base[state_key(key, rel)] = S
         pulled += 1
     return pulled, conflicts
 
 
+def push_memory(cfg, state, key, root):
+    src = memory_dir(root)
+    if not src.is_dir():
+        return 0, []
+    # .from-other-device. は競合時に置いた相手側の版で、このデバイスで確認するためのもの
+    files = {str(f.relative_to(src)).replace("\\", "/"): f for f in src.rglob("*")
+             if f.is_file() and ".from-other-device." not in f.name}
+    return push_files(cfg, state, "memory", key, files, project_store(cfg, key) / "memory", PathMapper(root))
+
+
+def pull_memory(cfg, state, key, root):
+    return pull_files(cfg, state, "memory", key, project_store(cfg, key) / "memory", memory_dir(root), PathMapper(root))
+
+
+def project_store(cfg, key):
+    return store_path(cfg) / "projects" / safe_key(key)
+
+
+# ---------------------------------------------------------------- 共有する項目 (会話・プロジェクトに結び付くもの)
+
+def linked_items(cfg):
+    """plans / file-history / mcp を共有するか ({名前: bool})。共有先に保存されるので全デバイスで共通。"""
+    return dict(LINKED_ITEMS, **store_options(cfg).get("linked_items", {}))
+
+
+SLUG_RE = re.compile(r'"slug"\s*:\s*"([A-Za-z0-9_.-]+)"')
+
+
+def session_slugs(text):
+    """会話が使ったプランの名前 (プランは <slug>.md, サブエージェントのものは <slug>-agent-<ID>.md)。"""
+    return set(SLUG_RE.findall(text))
+
+
+def plans_dir(root=None):
+    """プランの置き場所。設定 plansDirectory があればそれ (相対パスはプロジェクトのルートから)。"""
+    cands = []
+    if root:
+        cands += [Path(root) / ".claude" / "settings.local.json", Path(root) / ".claude" / "settings.json"]
+    cands.append(claude_dir() / "settings.json")
+    for c in cands:
+        v = load_json(c, {}).get("plansDirectory") if c.exists() else None
+        if isinstance(v, str) and v.strip():
+            d = Path(os.path.expanduser(v.strip()))
+            if not d.is_absolute():
+                d = Path(root or home_dir()) / d
+            return d
+    return claude_dir() / "plans"
+
+
+def plan_files(root, slugs):
+    d = plans_dir(root)
+    out = {}
+    if not d.is_dir():
+        return out
+    for slug in slugs:
+        for f in [d / (slug + ".md")] + sorted(d.glob(glob_escape(slug) + "-agent-*.md")):
+            if f.is_file():
+                out[f.name] = f
+    return out
+
+
+def glob_escape(s):
+    return re.sub(r"([*?\[])", r"[\1]", s)
+
+
+def push_plans(cfg, state, key, root, slugs):
+    return push_files(cfg, state, "plans", key, plan_files(root, slugs), project_store(cfg, key) / "plans",
+                      PathMapper(root))
+
+
+def pull_plans(cfg, state, key, root):
+    return pull_files(cfg, state, "plans", key, project_store(cfg, key) / "plans", plans_dir(root), PathMapper(root),
+                      only=lambda rel: ".from-other-device." not in rel)
+
+
+def file_history_dir(sid):
+    return claude_dir() / "file-history" / sid
+
+
+def push_file_history(cfg, state, key, sids, report):
+    """編集前のスナップショットを送る。スナップショットは一度書かれると変わらないので、増えた分だけ送る。
+    秘密情報を含むものは、伏せ字にするとチェックポイントの復元で壊れたファイルを書き戻すことになるので送らない
+    (secrets warn のときだけそのまま送る)。report: {"skipped": [...], "warned": [...]}"""
+    st = project_store(cfg, key) / "file-history"
+    seen = state.setdefault("file_history", {})
+    mode = secret_mode(cfg)
+    n = 0
+    for sid in sorted(sids):
+        src = file_history_dir(sid)
+        if not src.is_dir():
+            continue
+        for f in sorted(src.rglob("*")):
+            if not f.is_file():
+                continue
+            rel = sid + "/" + str(f.relative_to(src)).replace("\\", "/")
+            stamp = "{}:{}".format(f.stat().st_size, f.stat().st_mtime_ns)
+            dst = st / rel
+            if seen.get(state_key(key, rel)) == stamp and dst.exists():
+                continue
+            if f.stat().st_size > HARD_LIMIT:
+                report.setdefault("skipped", []).append(rel + " (大きすぎるため)")
+                seen[state_key(key, rel)] = stamp
+                continue
+            data = f.read_bytes()
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                text = None
+            if text is not None:
+                filt = SecretFilter("warn")
+                filt(text)
+                if filt.found:
+                    if mode != "warn":
+                        report.setdefault("skipped", []).append("{} ({})".format(rel, filt.summary()))
+                        seen[state_key(key, rel)] = stamp
+                        if dst.exists():
+                            dst.unlink()
+                        continue
+                    report.setdefault("warned", []).append("{} ({})".format(rel, filt.summary()))
+            if not dst.exists() or dst.read_bytes() != data:
+                write_bytes(dst, data)
+                n += 1
+            seen[state_key(key, rel)] = stamp
+    return n
+
+
+def pull_file_history(cfg, key, sids=None, forks=()):
+    """共有先のスナップショットを手元に置く。手元に同じ名前のものがあれば手元を優先する。
+    forks: [(元の会話ID, 取り込んだ別の会話ID)]。別の会話として取り込んだ会話にも同じものを置く"""
+    st = project_store(cfg, key) / "file-history"
+    if not st.is_dir():
+        return 0
+    targets = {}
+    for d in st.iterdir():
+        if d.is_dir() and (sids is None or d.name in sids):
+            targets.setdefault(d.name, []).append(d.name)
+    for sid, fid in forks:
+        if (st / sid).is_dir():
+            targets.setdefault(sid, []).append(fid)
+    n = 0
+    for sid, names in targets.items():
+        for f in sorted((st / sid).rglob("*")):
+            if not f.is_file() or f.name.endswith(".ccshare-tmp"):
+                continue
+            rel = f.relative_to(st / sid)
+            for name in names:
+                dst = file_history_dir(name) / rel
+                if not dst.exists():
+                    write_bytes(dst, f.read_bytes())
+                    n += 1
+    return n
+
+
+# ---------------------------------------------------------------- MCP サーバの設定 (~/.claude.json)
+
+MCP_SECRET_KEY = re.compile(r"(?i)secret|token|password|passwd|api[_-]?key|credential|authorization|cookie")
+MCP_VALUE_REF = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}$")
+
+
+def claude_json_path():
+    """ユーザー単位の MCP サーバ (user / local スコープ) が入っているファイル。"""
+    d = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(d) / ".claude.json" if d else home_dir() / ".claude.json"
+
+
+def mcp_redact(server):
+    """共有先に送る形にする。env と headers の値はすべて伏せる (${VAR} 参照だけは残す)。
+    名前が秘密らしい項目 (token, secret, password ...) も伏せ、残りの文字列も秘密情報のパターンで伏せる。"""
+    filt = SecretFilter("mask")
+
+    def walk(o, key=None, in_secret_map=False):
+        if isinstance(o, dict):
+            return {k: walk(v, k, in_secret_map or k in ("env", "headers")) for k, v in o.items()}
+        if isinstance(o, list):
+            return [walk(x, key, in_secret_map) for x in o]
+        if isinstance(o, str):
+            if MCP_VALUE_REF.match(o) or o.startswith("[REDACTED:"):
+                return o
+            if in_secret_map or (key and MCP_SECRET_KEY.search(key)):
+                return REDACTED.format(key or "secret")
+            return filt(o)
+        return o
+    return walk(server)
+
+
+def redacted_keys(o, path=""):
+    """伏せ字のまま残っている項目の場所 (env.API_KEY など)。"""
+    out = []
+    if isinstance(o, dict):
+        for k, v in o.items():
+            out += redacted_keys(v, "{}.{}".format(path, k) if path else k)
+    elif isinstance(o, list):
+        for i, v in enumerate(o):
+            out += redacted_keys(v, "{}[{}]".format(path, i))
+    elif isinstance(o, str) and "[REDACTED:" in o:
+        out.append(path)
+    return out
+
+
+def jhash(o):
+    return None if o is None else sha(json.dumps(o, sort_keys=True, ensure_ascii=False))
+
+
+def load_claude_json():
+    p = claude_json_path()
+    if not p.exists():
+        return {}
+    data = load_json(p, None)
+    if not isinstance(data, dict):
+        raise RuntimeError("{} を読めませんでした (壊れているか書き込み中)。MCP の設定は同期しません。".format(p))
+    return data
+
+
+def project_entry_key(data, root):
+    for k in (data.get("projects") or {}):
+        if same_path(k, root):
+            return k
+    return str(root).replace("\\", "/") if is_windows() else str(root)
+
+
+def mcp_local(data, root=None):
+    if root is None:
+        return dict(data.get("mcpServers") or {})
+    return dict(((data.get("projects") or {}).get(project_entry_key(data, root)) or {}).get("mcpServers") or {})
+
+
+def mcp_store_file(cfg, key=None):
+    return (project_store(cfg, key) if key else store_path(cfg)) / "mcp.json"
+
+
+def push_mcp(cfg, state, key=None, root=None):
+    """手元の MCP サーバを共有先に送る (サーバごとの 3-way)。戻り値: (送った数, 競合したサーバ名)"""
+    data = load_claude_json()
+    local = mcp_local(data, root)
+    mapper = PathMapper(root)
+    sf = mcp_store_file(cfg, key)
+    stored = load_json(sf, {}).get("servers", {})
+    base = state.setdefault("mcp", {})
+    ns = key or "~user"
+    out, n, conflicts = dict(stored), 0, []
+    for name in sorted(set(local) | set(stored)):
+        l = mapper.walk(mcp_redact(local[name]), mapper.to_store) if name in local else None
+        L, S, B = jhash(l), jhash(stored.get(name)), base.get(state_key(ns, name))
+        if L == S:
+            base[state_key(ns, name)] = L
+        elif S == B:
+            if l is None:
+                del out[name]  # このデバイスで削除した
+                base.pop(state_key(ns, name), None)
+            else:
+                out[name] = l
+                base[state_key(ns, name)] = L
+            n += 1
+        elif L != B:
+            conflicts.append(name)
+    if out != stored:
+        if out or sf.exists():
+            save_json(sf, {"servers": out})
+    return n, conflicts
+
+
+def pull_mcp(cfg, state, key=None, root=None):
+    """共有先の MCP サーバを ~/.claude.json に反映する。戻り値: (反映した数, 秘密が足りないサーバ, 競合したサーバ名)
+    秘密 (伏せ字) の値は手元の同じサーバにあればそれを使う。無ければそのサーバは追加せず知らせる。"""
+    sf = mcp_store_file(cfg, key)
+    if not sf.exists():
+        return 0, [], []
+    stored = load_json(sf, {}).get("servers", {})
+    data = load_claude_json()
+    local = mcp_local(data, root)
+    mapper = PathMapper(root)
+    base = state.setdefault("mcp", {})
+    ns = key or "~user"
+    new, n, missing, conflicts = dict(local), 0, [], []
+    for name in sorted(set(local) | set(stored)):
+        l, s = local.get(name), stored.get(name)
+        L = jhash(mapper.walk(mcp_redact(l), mapper.to_store)) if l is not None else None
+        S, B = jhash(s), base.get(state_key(ns, name))
+        if L == S:
+            base[state_key(ns, name)] = S
+            continue
+        if L == B or (l is None and B is None):  # 手元は前回の同期から変わっていない
+            if s is None:
+                del new[name]  # 別のデバイスで削除された
+                base.pop(state_key(ns, name), None)
+                n += 1
+                continue
+            v = keep_redacted(mapper.walk(s, mapper.to_local), l or {})
+            lack = redacted_keys(v)
+            if lack:
+                missing.append((name, lack))
+                continue
+            new[name] = v
+            base[state_key(ns, name)] = S
+            n += 1
+        elif S == B:
+            continue  # 手元の方が新しい。push で送る
+        else:
+            conflicts.append(name)  # 両方で変わっている: 手元を残す
+    if new != local:
+        save_mcp_local(data, new, root)
+    return n, missing, conflicts
+
+
+def save_mcp_local(data, servers, root=None):
+    """~/.claude.json の mcpServers だけを書き換える。Claude Code が書いている途中の値を消さないよう、直前に読み直す。"""
+    p = claude_json_path()
+    fresh = load_claude_json() if p.exists() else data
+    if p.exists():
+        b = ccshare_dir() / "backup-claude-json"
+        b.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, b / datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f.json"))
+        for old in sorted(b.iterdir())[:-5]:
+            old.unlink()
+    if root is None:
+        fresh["mcpServers"] = servers
+    else:
+        projects = fresh.setdefault("projects", {})
+        projects.setdefault(project_entry_key(fresh, root), {})["mcpServers"] = servers
+    write_text(p, json.dumps(fresh, ensure_ascii=False, indent=2) + "\n")
+
+
+def mcp_lines(n, missing, conflicts, label, pushed=False):
+    lines = []
+    if n:
+        lines.append("  MCP ({}): {} 件を{}".format(label, n, "送信" if pushed else "反映 (Claude Code の次回起動から有効)"))
+    for name, keys in missing:
+        lines.append("  MCP ({}): {} は秘密の値 ({}) がこのデバイスに無いため追加していません。"
+                     "`claude mcp add` で値を入れて追加すると、以後はこの設定と一致して同期されます。".format(
+                         label, name, ", ".join(keys)))
+    for name in conflicts:
+        lines.append("  MCP ({}): {} は両方のデバイスで変更されています。手元の設定を残しました。".format(label, name))
+    return lines
+
+
+# ---------------------------------------------------------------- 同期の除外
+
+def exclusions(cfg):
+    """(除外したプロジェクトのキーの集合, {キー: 除外した会話IDの集合})。共有先に保存されるので全デバイスで共通。"""
+    ex = store_options(cfg).get("exclude", {})
+    return set(ex.get("projects", [])), {k: set(v) for k, v in ex.get("sessions", {}).items()}
+
+
+def project_excluded(cfg, key):
+    return key in exclusions(cfg)[0]
+
+
+def excluded_sessions(cfg, key):
+    return exclusions(cfg)[1].get(key, set())
+
+
+def purge_session(cfg, key, sid):
+    """共有先から会話と、それに付随するもの (サブエージェント・プラン・スナップショット) を消す。"""
+    pd = project_store(cfg, key)
+    f = pd / "sessions" / (sid + ".jsonl")
+    removed = False
+    if stored_exists(f):
+        for slug in session_slugs(read_stored(f)):
+            for p in [pd / "plans" / (slug + ".md")] + list((pd / "plans").glob(glob_escape(slug) + "-agent-*.md")):
+                if p.exists():
+                    p.unlink()
+        remove_stored(f)
+        removed = True
+    for c in (pd / "sessions").glob(glob_escape(sid) + "*.jsonl") if (pd / "sessions").is_dir() else []:
+        if conflict_base(c.stem) == sid:
+            c.unlink()
+            removed = True
+    for d in (pd / "sessions" / sid, pd / "file-history" / sid):
+        if d.is_dir():
+            shutil.rmtree(d)
+            removed = True
+    return removed
+
+
 def push_project(cfg, state, key, root):
-    """会話・メモリ・ファイルのマニフェストを送る。結果の表示用の行を返す。"""
+    """会話・メモリ・プラン・スナップショット・MCP・ファイルのマニフェストを送る。結果の表示用の行を返す。"""
     lines = []
     secrets = {}
-    n, conflicts = push_sessions(cfg, state, key, root, report=secrets)
+    shared = {}
+    n, conflicts = push_sessions(cfg, state, key, root, report=secrets, shared=shared)
     mn, mconf = push_memory(cfg, state, key, root)
+    items = linked_items(cfg)
+    extra = []
+    pconf = []
+    if items["plans"]:
+        pn, pconf = push_plans(cfg, state, key, root, set().union(*shared.values()) if shared else set())
+        if pn:
+            extra.append("プラン {} 件".format(pn))
+    fh = {}
+    if items["file-history"]:
+        fn = push_file_history(cfg, state, key, shared.keys(), fh)
+        if fn:
+            extra.append("スナップショット {} 件".format(fn))
     m = build_manifest(root)
     m["device"] = device_id(cfg)
-    save_json(store_path(cfg) / "projects" / safe_key(key) / "manifest.json", m)
-    lines.append("[{}] セッション {} 件・メモリ {} 件を送信、ファイル {} 件のマニフェストを記録".format(
-        key, n, mn, len(m["files"])))
+    save_json(project_store(cfg, key) / "manifest.json", m)
+    lines.append("[{}] セッション {} 件・メモリ {} 件{}を送信、ファイル {} 件のマニフェストを記録".format(
+        key, n, mn, "".join("・" + e for e in extra), len(m["files"])))
     if m.get("git") and m["git"].get("dirty"):
         lines.append("  注意: 未コミットの変更があります。ファイルは Git で別途共有してください。")
     for sid in conflicts:
         lines.append("  競合: {} は別のデバイスでも更新されています。先に pull してください。".format(sid))
     for rel in mconf:
         lines.append("  競合: メモリ {} は別のデバイスでも更新されています。先に pull してください。".format(rel))
+    for rel in pconf:
+        lines.append("  競合: プラン {} は別のデバイスでも更新されています。先に pull してください。".format(rel))
     mode = secret_mode(cfg)
     for sid, summary in sorted(secrets.items()):
         what = {"mask": "伏せ字にして送りました", "warn": "そのまま送りました", "block": "送りませんでした"}[mode]
         lines.append("  秘密情報: {} に {} が含まれていたため、{}。".format(sid, summary, what))
+    for rel in fh.get("skipped", [])[:20]:
+        lines.append("  スナップショット {} は送りませんでした (伏せ字にすると復元で壊れるため)。".format(rel))
+    for rel in fh.get("warned", [])[:20]:
+        lines.append("  秘密情報: スナップショット {} をそのまま送りました。".format(rel))
+    if items["mcp"]:
+        try:
+            mn2, mc2 = push_mcp(cfg, state, key, root)
+            lines += mcp_lines(mn2, [], mc2, "このプロジェクト", pushed=True)
+        except RuntimeError as e:
+            lines.append("  " + str(e))
     return lines
 
 
@@ -935,31 +1361,56 @@ def pull_project(cfg, state, key, root, skip=()):
     lines = []
     n, forks = pull_sessions(cfg, state, key, root, skip=skip)
     mn, mconf = pull_memory(cfg, state, key, root)
-    lines.append("[{}] セッション {} 件・メモリ {} 件を取り込みました ({})".format(key, n, mn, root))
+    items = linked_items(cfg)
+    extra, pconf, total = [], [], n + len(forks) + mn
+    if items["plans"]:
+        pn, pconf = pull_plans(cfg, state, key, root)
+        total += pn
+        if pn:
+            extra.append("プラン {} 件".format(pn))
+    if items["file-history"]:
+        fn = pull_file_history(cfg, key, forks=forks)
+        if fn:
+            extra.append("スナップショット {} 件".format(fn))
+    lines.append("[{}] セッション {} 件・メモリ {} 件{}を取り込みました ({})".format(
+        key, n, mn, "".join("・" + e for e in extra), root))
     for sid, fid in forks:
         lines.append("  競合: {} は両方で更新されていたため、相手側の版を {} として取り込みました。".format(sid, fid))
-    for name in mconf:
-        lines.append("  競合: メモリが両方で更新されていたため、相手側の版を {} として置きました。内容をまとめてください。".format(name))
-    return lines, n + len(forks) + mn
+    for what, names in (("メモリ", mconf), ("プラン", pconf)):
+        for name in names:
+            lines.append("  競合: {}が両方で更新されていたため、相手側の版を {} として置きました。内容をまとめてください。".format(
+                what, name))
+    if items["mcp"]:
+        try:
+            lines += mcp_lines(*pull_mcp(cfg, state, key, root), label="このプロジェクト")
+        except RuntimeError as e:
+            lines.append("  " + str(e))
+    return lines, total
 
 
 def pruned_ids(cfg, key):
     return load_json(store_path(cfg) / "projects" / safe_key(key) / "pruned.json", {})
 
 
-def push_sessions(cfg, state, key, root, report=None):
-    """report: 秘密情報が見つかったセッションを {id: 概要} で受け取る dict"""
+def push_sessions(cfg, state, key, root, report=None, shared=None):
+    """report: 秘密情報が見つかったセッションを {id: 概要} で受け取る dict
+    shared: 共有している (除外していない) セッションを {id: 使ったプランの名前の集合} で受け取る dict"""
     st = store_path(cfg) / "projects" / safe_key(key) / "sessions"
     sessions = local_sessions(root)
     mapper = PathMapper(root, aliases=root_aliases(root, [c for _f, c in sessions.values()]))
     mode = secret_mode(cfg)
     slim = slimmer(cfg)
     pruned = pruned_ids(cfg, key)
+    excluded = excluded_sessions(cfg, key)
     pushed, conflicts = 0, []
     for sid, (f, _cwd) in sorted(sessions.items()):
+        if sid in excluded:
+            continue
         filt = SecretFilter(mode)
         to_store = store_converter(mapper, filt, slim)
         local = convert_jsonl(read_text(f), to_store)
+        if shared is not None:
+            shared[sid] = session_slugs(local)
         L = sha(local)
         dst = st / (sid + ".jsonl")
         S = sha(read_stored(dst)) if stored_exists(dst) else None
@@ -1138,8 +1589,11 @@ def pull_sessions(cfg, state, key, root, skip=()):
     mapper = PathMapper(root, aliases=root_aliases(root, [c for _f, c in have.values()]))
     to_store = store_converter(mapper, SecretFilter(secret_mode(cfg)), slimmer(cfg))
     to_local = lambda o: mapper.walk(o, mapper.to_local)
+    skip = set(skip) | excluded_sessions(cfg, key)
     pulled, forks = 0, []
     for sid, src in conflict_copies(st):
+        if sid in skip:
+            continue
         # クラウドドライブが両方の版を残した: 会話の競合と同じく、別セッションとして取り込む
         stored = read_stored(src)
         if not stored.endswith("\n"):
@@ -1258,7 +1712,7 @@ def git_env_args(args):
     return out
 
 
-STORE_DATA = ("config", "projects", "ccshare.json")
+STORE_DATA = ("config", "projects", "ccshare.json", "mcp.json")
 
 
 def cmd_init(args):
@@ -1492,6 +1946,19 @@ def cmd_link(args):
     store_commit(cfg, "ccshare: link from {}".format(device_id(cfg)))
 
 
+def sync_user_mcp(cfg, state, push):
+    """全プロジェクト共通 (user スコープ) の MCP サーバ。items add mcp で有効にしたときだけ。"""
+    if not linked_items(cfg)["mcp"]:
+        return []
+    try:
+        if push:
+            n, conflicts = push_mcp(cfg, state)
+            return [l.strip() for l in mcp_lines(n, [], conflicts, "全プロジェクト共通", pushed=True)]
+        return [l.strip() for l in mcp_lines(*pull_mcp(cfg, state), label="全プロジェクト共通")]
+    except RuntimeError as e:
+        return [str(e)]
+
+
 def cmd_push(args):
     cfg = load_config()
     store_fetch(cfg)
@@ -1504,6 +1971,7 @@ def cmd_push(args):
             print("設定を送信しました。")
         else:
             print("設定は送信しませんでした: 別のデバイスで更新されています。先に pull してください。")
+        print("\n".join(sync_user_mcp(cfg, state, push=True)))
     for key, root in target_projects(cfg, args):
         link_project(cfg, root, key, quiet=True)
         print("\n".join(push_project(cfg, state, key, root)))
@@ -1518,6 +1986,7 @@ def cmd_pull(args):
     if not args.no_settings:
         pull_settings(cfg)
         state["settings_base"] = config_hash(cfg)
+        print("\n".join(sync_user_mcp(cfg, state, push=False)))
     for key, root in target_projects(cfg, args):
         lines, _n = pull_project(cfg, state, key, root)
         print("\n".join(lines))
@@ -1590,11 +2059,47 @@ def cmd_status(args):
     print("秘密情報: {}".format({"mask": "伏せ字にして送る", "warn": "警告のみ", "block": "含む会話は送らない"}[secret_mode(cfg)]))
     total = dir_size(st)
     print("共有先の手元コピー: {} (うち git の履歴 {})".format(human(total), human(dir_size(st / ".git"))))
+    print("会話と一緒に共有: " + ", ".join("{} {}".format(k, "オン" if v else "オフ") for k, v in linked_items(cfg).items()))
+    projects, sessions = exclusions(cfg)
     for key, root in cfg.get("projects", {}).items():
+        if key in projects:
+            print("  {} -> {} (同期から除外)".format(key, root))
+            continue
         sd = st / "projects" / safe_key(key) / "sessions"
         n = len(stored_sessions(sd))
-        print("  {} -> {} (ローカル {} 件 / 共有先 {} 件, {})".format(
-            key, root, len(local_sessions(root)), n, human(dir_size(sd))))
+        ex = len(sessions.get(key, ()))
+        print("  {} -> {} (ローカル {} 件 / 共有先 {} 件, {}{})".format(
+            key, root, len(local_sessions(root)), n, human(dir_size(sd)), ", 除外 {} 件".format(ex) if ex else ""))
+
+
+ITEM_DESC = {"plans": "プランモードのプラン", "file-history": "編集前のスナップショット (チェックポイントの復元)",
+             "mcp": "MCP サーバの設定 (秘密の値は送らない)"}
+
+
+def set_item(cfg, opts, name, on):
+    """共有項目をオン・オフする (opts は共有先の ccshare.json の中身。保存は呼び出し側)。
+    オフにしたものは共有先から消す。戻り値: 表示用の文"""
+    name = (name or "").strip().strip("/\\")
+    if name in LINKED_ITEMS:
+        opts["linked_items"] = dict(opts.get("linked_items", {}), **{name: bool(on)})
+        if not on:
+            remove_linked_data(cfg, name)
+    else:
+        if not name or name in NEVER_ITEMS or re.search(r"[/\\]|^\.\.?$", name):
+            raise RuntimeError("{} は共有できません (~/.claude 直下のファイル名かフォルダ名を指定してください)".format(name))
+        if name in CONFIG_ITEMS:
+            if not on:
+                raise RuntimeError("{} は既定の共有項目なので外せません。".format(name))
+            return "{} は既定で共有しています。".format(name)
+        extra = [i for i in opts.get("extra_items", []) if i != name]
+        if on:
+            extra.append(name)
+        else:
+            d = store_path(cfg) / "config" / name
+            if d.exists():
+                shutil.rmtree(d) if d.is_dir() else d.unlink()
+        opts["extra_items"] = extra
+    return "{} を{}".format(name, "共有します。" if on else "共有しないようにしました (共有先からも削除)。")
 
 
 def cmd_items(args):
@@ -1602,28 +2107,119 @@ def cmd_items(args):
     cfg = load_config()
     store_fetch(cfg)
     opts = store_options(cfg)
-    extra = opts.get("extra_items", [])
     if args.action in ("add", "remove"):
-        name = (args.name or "").strip().strip("/\\")
-        if not name or name in NEVER_ITEMS or re.search(r"[/\\]|^\.\.?$", name):
-            sys.exit("ccshare: {} は共有できません (~/.claude 直下のファイル名かフォルダ名を指定してください)".format(name))
-        if args.action == "add" and name not in extra and name not in CONFIG_ITEMS:
-            extra.append(name)
-        if args.action == "remove":
-            if name in CONFIG_ITEMS:
-                sys.exit("ccshare: {} は既定の共有項目なので外せません。".format(name))
-            extra = [i for i in extra if i != name]
-            d = store_path(cfg) / "config" / name
-            if d.exists():
-                shutil.rmtree(d) if d.is_dir() else d.unlink()
-        opts["extra_items"] = extra
+        set_item(cfg, opts, args.name, args.action == "add")
         save_json(store_path(cfg) / "ccshare.json", opts)
-        store_commit(cfg, "ccshare: items {} {} from {}".format(args.action, name, device_id(cfg)))
+        store_commit(cfg, "ccshare: items {} {} from {}".format(args.action, args.name, device_id(cfg)))
+    extra = opts.get("extra_items", [])
     print("既定: " + ", ".join(CONFIG_ITEMS))
     print("追加: " + (", ".join(extra) or "(なし)"))
     rest = [i for i in OPTIONAL_ITEMS if i not in extra]
     if rest:
         print("追加できる例: " + ", ".join(rest))
+    for name, on in linked_items(cfg).items():
+        print("{}: {} ({})".format(name, "共有する" if on else "共有しない", ITEM_DESC[name]))
+
+
+def remove_linked_data(cfg, name):
+    """items remove で外した項目を共有先から消す (各デバイスの手元のものは消さない)。"""
+    st = store_path(cfg)
+    if name == "mcp":
+        targets = [st / "mcp.json"] + list((st / "projects").glob("*/mcp.json"))
+    else:
+        targets = list((st / "projects").glob("*/" + name))
+    for t in targets:
+        if t.is_dir():
+            shutil.rmtree(t)
+        elif t.exists():
+            t.unlink()
+
+
+def resolve_project(cfg, target):
+    """パスかキーからプロジェクトのキーとルートを求める。"""
+    if target and not Path(target).expanduser().is_dir():
+        if target in cfg.get("projects", {}) or (store_path(cfg) / "projects" / safe_key(target)).is_dir():
+            return target, cfg.get("projects", {}).get(target)
+        sys.exit("ccshare: プロジェクト {} が見つかりません (パスか、status に出るキーを指定してください)".format(target))
+    path = Path(target).expanduser() if target else None
+    key, root = find_project(cfg, path)
+    if key:
+        return key, root
+    key = default_project_key(path)
+    if not key:
+        sys.exit("ccshare: git リポジトリの外です。プロジェクトのパスかキーを指定してください。")
+    top = run(["git", "rev-parse", "--show-toplevel"], cwd=path or os.getcwd(), check=False).stdout.strip()
+    return key, str(Path(top).resolve())
+
+
+def resolve_session(cfg, key, root, target):
+    """会話 ID (先頭の数文字でもよい) を求める。省略時はこのプロジェクトで最後に更新した会話 (今の会話)。"""
+    local = local_sessions(root) if root else {}
+    if not target:
+        if not local:
+            sys.exit("ccshare: このプロジェクトの会話が見つかりません。会話 ID を指定してください。")
+        return max(local.items(), key=lambda kv: kv[1][0].stat().st_mtime)[0]
+    ids = set(local) | set(stored_sessions(project_store(cfg, key) / "sessions"))
+    if target in ids:
+        return target
+    hits = sorted(i for i in ids if i.startswith(target))
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        return target  # まだどこにも無い ID でも、先に除外しておける
+    sys.exit("ccshare: {} に当てはまる会話が複数あります: {}".format(target, ", ".join(hits[:10])))
+
+
+def set_excluded(cfg, opts, key, sid=None, excluded=True, root=None):
+    """プロジェクト (sid なし) か会話を同期から外す / 戻す (保存は呼び出し側)。外したものは共有先から消す。
+    戻り値: 表示用の文"""
+    ex = opts.setdefault("exclude", {})
+    if sid is None:
+        cur = set(ex.get("projects", []))
+        ex["projects"] = sorted(cur | {key} if excluded else cur - {key})
+        label = "プロジェクト {}".format(key)
+    else:
+        cur = set(ex.get("sessions", {}).get(key, []))
+        cur = cur | {sid} if excluded else cur - {sid}
+        ex.setdefault("sessions", {})[key] = sorted(cur)
+        if not cur:
+            del ex["sessions"][key]
+        title = ""
+        if root:
+            have = local_sessions(root)
+            if sid in have:
+                title = session_title(read_text(have[sid][0]))
+        label = "会話 {}{}".format(sid, " ({})".format(title) if title else "")
+    if not excluded:
+        return "同期に戻しました: {}。次の push で送ります。".format(label)
+    if sid is None:
+        pd = project_store(cfg, key)
+        gone = pd.is_dir()
+        if gone:
+            shutil.rmtree(pd)
+    else:
+        gone = purge_session(cfg, key, sid)
+    return "同期から除外しました: {}。{}手元のデータはそのままです。".format(
+        label, "共有先からは削除しました。" if gone else "")
+
+
+def cmd_exclude(args):
+    """プロジェクト・会話を同期から外す / 戻す。共有先に保存されるので全デバイスで共通。手元の会話は消さない。"""
+    cfg = load_config()
+    store_fetch(cfg)
+    if args.what:
+        opts = store_options(cfg)
+        key, root = resolve_project(cfg, args.target if args.what == "project" else args.project)
+        sid = resolve_session(cfg, key, root, args.target) if args.what == "session" else None
+        print(set_excluded(cfg, opts, key, sid, excluded=args.cmd == "exclude", root=root))
+        save_json(store_path(cfg) / "ccshare.json", opts)
+        store_commit(cfg, "ccshare: {} {} from {}".format(args.cmd, args.what, device_id(cfg)))
+    projects, sessions = exclusions(cfg)
+    print("除外しているプロジェクト: " + (", ".join(sorted(projects)) or "(なし)"))
+    print("除外している会話:" + ("" if any(sessions.values()) else " (なし)"))
+    for key, sids in sorted(sessions.items()):
+        for sid in sorted(sids):
+            print("  [{}] {}".format(key, sid))
 
 
 def cmd_secrets(args):
@@ -1691,8 +2287,9 @@ def cmd_prune(args):
         pruned[f.stem] = now()
         save_json(pd / "pruned.json", pruned)
         remove_stored(f)
-        if f.with_suffix("").is_dir():
-            shutil.rmtree(f.with_suffix(""))
+        for d in (f.with_suffix(""), pd / "file-history" / f.stem):
+            if d.is_dir():
+                shutil.rmtree(d)
     store_commit(cfg, "ccshare: prune from {} at {}".format(device_id(cfg), now()))
     if args.squash and git_store(cfg):
         opts = store_options(cfg)
@@ -1710,6 +2307,162 @@ def cmd_prune(args):
         run(["git", "reflog", "expire", "--expire=now", "--all"], cwd=st, check=False)
         run(["git", "gc", "-q", "--prune=now"], cwd=st, check=False)
         print("履歴を作り直しました。手元のコピー: {}".format(human(dir_size(st))))
+
+
+# ---------------------------------------------------------------- 選択式の切り替え (/session-share:choose)
+
+def quick_title(p):
+    """会話のタイトル (AI が付けた題名、無ければ最初の依頼)。全行を JSON として読まずに探す。"""
+    title, prompt = None, None
+    try:
+        files = [p] if p.exists() else part_files(p)
+        for f in files:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if prompt is None and '"type":"user"' in line.replace(" ", "") and '"isMeta":true' not in line:
+                        try:
+                            c = json.loads(line).get("message", {}).get("content")
+                            if isinstance(c, str) and not c.startswith("<"):
+                                prompt = c
+                        except ValueError:
+                            pass
+                    if '-title"' in line or '"summary"' in line:
+                        try:
+                            d = json.loads(line)
+                            title = d.get("aiTitle") or d.get("customTitle") or d.get("summary") or title
+                        except ValueError:
+                            pass
+    except OSError:
+        pass
+    return (title or prompt or "").strip().replace("\n", " ")[:80]
+
+
+def tail_time(p):
+    """会話の最後の timestamp (ファイルの末尾だけ読む)。"""
+    files = [p] if p.exists() else part_files(p)
+    if not files:
+        return ""
+    try:
+        with open(files[-1], "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - 65536))
+            tail = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    for line in reversed(tail.splitlines()):
+        i = line.find('"timestamp":"')
+        if i >= 0:
+            return line[i + 13:i + 29].replace("T", " ")
+    return ""
+
+
+def project_list(cfg):
+    """リンク済み・共有先にある・除外しているプロジェクトをまとめる。"""
+    linked = cfg.get("projects", {})
+    excluded = exclusions(cfg)[0]
+    keys = dict.fromkeys(linked)
+    pdir = store_path(cfg) / "projects"
+    if pdir.is_dir():
+        for d in sorted(pdir.iterdir()):
+            info = load_json(d / "project.json", None)
+            if isinstance(info, dict) and info.get("key"):
+                keys.setdefault(info["key"])
+    for k in sorted(excluded):
+        keys.setdefault(k)
+    out = []
+    for key in keys:
+        sd = project_store(cfg, key) / "sessions"
+        out.append({"key": key, "root": linked.get(key), "excluded": key in excluded,
+                    "shared": len(stored_sessions(sd)), "size": human(dir_size(sd)),
+                    "excluded_sessions": len(excluded_sessions(cfg, key))})
+    return out
+
+
+def session_list(cfg, key):
+    root = cfg.get("projects", {}).get(key)
+    local = local_sessions(root) if root else {}
+    stored = stored_sessions(project_store(cfg, key) / "sessions")
+    excluded = excluded_sessions(cfg, key)
+    rows = []
+    for sid in set(local) | set(stored) | excluded:
+        lp = local.get(sid, (None,))[0]
+        sp = stored.get(sid)
+        src = lp or sp
+        rows.append({
+            "id": sid,
+            "title": quick_title(src) if src else "",
+            "last": tail_time(src) if src else "",
+            "local": lp is not None,
+            "shared": sp is not None,
+            "excluded": sid in excluded,
+            "size": human(lp.stat().st_size if lp else stored_size(sp)) if src else "",
+        })
+    rows.sort(key=lambda r: r["last"], reverse=True)
+    return {"key": key, "root": root, "sessions": rows}
+
+
+def choices_state(cfg):
+    opts = store_options(cfg)
+    extra = opts.get("extra_items", [])
+    items = [{"name": n, "on": on, "desc": ITEM_DESC[n]} for n, on in linked_items(cfg).items()]
+    items += [{"name": n, "on": n in extra, "desc": "~/.claude/" + n} for n in dict.fromkeys(OPTIONAL_ITEMS + extra)]
+    return {"device": cfg.get("device"), "always_shared": CONFIG_ITEMS, "items": items, "projects": project_list(cfg)}
+
+
+def apply_changes(cfg, body):
+    """{"items": {名前: bool}, "projects": {キー: 除外するか}, "sessions": [{"key", "id", "excluded"}]}"""
+    store_fetch(cfg)
+    opts = store_options(cfg)
+    # 途中で失敗して一部だけ反映されないよう、先に確かめる
+    for name, on in (body.get("items") or {}).items():
+        if on:
+            set_item(cfg, json.loads(json.dumps(opts)), name, True)  # 名前の確認だけ (オンにするだけなら何も消さない)
+        elif name in CONFIG_ITEMS:
+            raise RuntimeError("{} は既定の共有項目なので外せません。".format(name))
+    msgs = []
+    for name, on in (body.get("items") or {}).items():
+        msgs.append(set_item(cfg, opts, name, bool(on)))
+    for key, ex in (body.get("projects") or {}).items():
+        msgs.append(set_excluded(cfg, opts, key, None, bool(ex)))
+    for s in body.get("sessions") or []:
+        root = cfg.get("projects", {}).get(s["key"])
+        if not s.get("id"):
+            raise RuntimeError("会話の ID がありません: {}".format(s))
+        sid = resolve_session(cfg, s["key"], root, s["id"])
+        msgs.append(set_excluded(cfg, opts, s["key"], sid, bool(s.get("excluded")), root=root))
+    if msgs:
+        save_json(store_path(cfg) / "ccshare.json", opts)
+        store_commit(cfg, "ccshare: choose from {}".format(device_id(cfg)))
+    return msgs
+
+
+def cmd_choices(args):
+    """今の共有の状態を JSON で出す (選択肢を作るため)。--project を付けるとそのプロジェクトの会話の一覧。"""
+    cfg = load_config()
+    store_fetch(cfg)
+    if args.project:
+        key = args.project
+        if key not in cfg.get("projects", {}) and not project_store(cfg, key).is_dir():
+            key, _root = resolve_project(cfg, args.project)
+        out = session_list(cfg, key)
+        out["total"] = len(out["sessions"])
+        out["sessions"] = out["sessions"][: args.limit]
+    else:
+        out = choices_state(cfg)
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+
+
+def cmd_apply(args):
+    """選んだ変更をまとめて反映する。JSON は引数か標準入力 (-) で渡す:
+    {"items": {名前: 共有するか}, "projects": {キー: 除外するか}, "sessions": [{"key", "id", "excluded"}]}"""
+    cfg = load_config()
+    text = sys.stdin.read() if args.changes in (None, "-") else args.changes
+    try:
+        body = json.loads(text or "{}")
+    except ValueError as e:
+        sys.exit("ccshare: JSON を読めませんでした: {}".format(e))
+    msgs = apply_changes(cfg, body)
+    print("\n".join(msgs) if msgs else "変更はありません。")
 
 
 def cmd_auto(args):
@@ -1744,13 +2497,14 @@ def cmd_hook(args):
         if args.event == "start":
             pull_settings(cfg)
             state["settings_base"] = config_hash(cfg)
+            print("\n".join(sync_user_mcp(cfg, state, push=False)))
             lines, n = pull_project(cfg, state, key, root, skip={data.get("session_id")})
             save_state(state)
             print("\n".join(lines))
             if n:
                 out.write("session-share: 他のデバイスの会話・メモリを {} 件取り込みました (/session-share:list で一覧)。\n".format(n))
         else:
-            print("\n".join(push_project(cfg, state, key, root)))
+            print("\n".join(sync_user_mcp(cfg, state, push=True) + push_project(cfg, state, key, root)))
             save_state(state)
             store_commit(cfg, "ccshare: auto push from {} at {}".format(device_id(cfg), now()))
     except BaseException as e:  # noqa
@@ -1797,8 +2551,15 @@ def main():
     sp.add_parser("status").set_defaults(fn=cmd_status)
     a = sp.add_parser("items", help="共有する設定項目の確認・追加・削除")
     a.add_argument("action", nargs="?", choices=["list", "add", "remove"], default="list")
-    a.add_argument("name", nargs="?", help="~/.claude 直下の名前 (例: rules)")
+    a.add_argument("name", nargs="?", help="~/.claude 直下の名前 (例: rules) か plans / file-history / mcp")
     a.set_defaults(fn=cmd_items)
+    for name in ("exclude", "include"):
+        a = sp.add_parser(name, help="プロジェクト・会話を同期から外す" if name == "exclude" else "除外を取り消す")
+        a.add_argument("what", nargs="?", choices=["project", "session"])
+        a.add_argument("target", nargs="?", help="project: パスかキー (既定: カレント) / session: 会話 ID か先頭の数文字 "
+                       "(既定: このプロジェクトで最後に更新した会話 = 今の会話)")
+        a.add_argument("--project", help="session のときの対象プロジェクトのパス (既定: カレント)")
+        a.set_defaults(fn=cmd_exclude)
     a = sp.add_parser("secrets", help="秘密情報の扱い (mask / warn / block)")
     a.add_argument("mode", nargs="?", choices=["mask", "warn", "block"])
     a.set_defaults(fn=cmd_secrets)
@@ -1811,6 +2572,13 @@ def main():
     a.add_argument("--squash", action="store_true", help="git の履歴を1つにまとめて容量を減らす")
     a.add_argument("--dry-run", action="store_true", help="対象を表示するだけ")
     a.set_defaults(fn=cmd_prune)
+    a = sp.add_parser("choices", help="共有の状態を JSON で出す (/session-share:choose 用)")
+    a.add_argument("--project", help="このプロジェクト (キーかパス) の会話を一覧する")
+    a.add_argument("--limit", type=int, default=40, help="会話をいくつまで出すか (新しい順)")
+    a.set_defaults(fn=cmd_choices)
+    a = sp.add_parser("apply", help="選んだ変更をまとめて反映する (/session-share:choose 用)")
+    a.add_argument("changes", nargs="?", help='JSON。省略か - で標準入力')
+    a.set_defaults(fn=cmd_apply)
     a = sp.add_parser("auto", help="起動時 pull / 終了時 push の自動化 (このデバイス)")
     a.add_argument("state", nargs="?", choices=["on", "off"])
     a.set_defaults(fn=cmd_auto)
