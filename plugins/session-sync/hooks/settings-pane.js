@@ -26,6 +26,9 @@ let shown = {} // 作業フォルダのキー -> 並べるセッションの数 
 let python = null // 動いた Python の呼び方
 let sessionCwd = null // このセッションのフォルダ
 let badge = null // このセッションを共有しているか (ccshare shared の結果)。入力欄の上の帯に出す
+let bandBusy = false // 帯のボタンで、このセッションの共有を切り替えている途中
+let bandConfirm = false // 共有先から消す前の確認を出しているか
+let bandMsg = null // 帯に出す結果 { kind: 'ok' | 'error', text }
 let opening = null // デスクトップアプリで開いているセッションの ID
 // 暗号化: ccshare encrypt status --json の結果 / 'loading' / { error }
 let enc = null
@@ -177,11 +180,60 @@ async function refreshBadge($) {
     const args = ['shared', '--session', sid]
     if (sessionCwd) args.push('--project', sessionCwd)
     const r = await ccshare($, args, undefined, 30000)
-    badge = r.exitCode === 0 ? JSON.parse(r.stdout) : null
+    badge = r.exitCode === 0 ? { ...JSON.parse(r.stdout), sid } : null
   } catch (err) {
     badge = null
   }
   $.ui.invalidate('ui.render')
+}
+
+// 帯のボタン: このセッションを共有する / しないを、設定画面を開かずにその場で切り替える
+function bandToggle($) {
+  if (!badge || !badge.key || bandBusy) return
+  bandMsg = null
+  // 共有先にあるものを外すと共有先から消えるので、一度確かめる
+  if (badge.on && badge.stored && !bandConfirm) {
+    bandConfirm = true
+    $.ui.invalidate('ui.render')
+    return
+  }
+  void bandApply($, !badge.on)
+}
+
+async function bandApply($, share) {
+  bandBusy = true
+  bandConfirm = false
+  $.ui.invalidate('ui.render')
+  const body = { sessions: [{ key: badge.key, id: badge.sid, share }], roots: badge.root ? { [badge.key]: badge.root } : {} }
+  try {
+    // 共有を始めたときはその場で送るので、時間がかかることがある
+    const r = await ccshare($, ['apply', '-'], JSON.stringify(body), 600000)
+    if (r.exitCode !== 0) throw new Error(errorText(r))
+    bandMsg = { kind: 'ok', text: share ? '共有しました' : '共有をやめました (このデバイスのデータはそのまま)' }
+  } catch (err) {
+    bandMsg = { kind: 'error', text: '切り替えられませんでした: ' + String(err.message || err).split('\n')[0] }
+  }
+  bandBusy = false
+  await refreshBadge($)
+  // 設定画面を開いていれば、その一覧も読み直す
+  if (data) void load($)
+}
+
+// 帯の切り替えボタンと、その結果
+function bandControls($, Text, Button) {
+  if (!badge || !badge.setup || !badge.key) return []
+  if (bandBusy) return [Text({ dimColor: true, children: [badge.on ? '共有をやめています…' : '共有しています…'] })]
+  if (bandConfirm) {
+    return [
+      Text({ color: 'warning', children: ['共有先からこのセッションを消します (このデバイスのデータはそのまま)'] }),
+      Button({ key: 'band-unshare', label: '共有しない', onPress: () => { void bandApply($, false) } }),
+      Button({ key: 'band-cancel', label: 'やめる', onPress: () => { bandConfirm = false; $.ui.invalidate('ui.render') } }),
+    ]
+  }
+  return [
+    Button({ key: 'band-toggle', label: badge.on ? '共有しない' : '共有する', onPress: () => bandToggle($) }),
+    ...(bandMsg ? [Text({ color: bandMsg.kind === 'ok' ? 'success' : 'error', children: [bandMsg.text] })] : []),
+  ]
 }
 
 async function loadSessions($, key) {
@@ -238,6 +290,7 @@ async function save($) {
     const r = await ccshare($, ['apply', '-'], JSON.stringify(body), 600000)
     if (r.exitCode !== 0) throw new Error(errorText(r))
     pending = EMPTY()
+    bandMsg = null
     status = { kind: 'ok', lines: ['保存しました。共有の設定は全デバイスに反映されます。', ...r.stdout.trim().split('\n').filter(Boolean)] }
     busy = false
     void refreshBadge($)
@@ -434,6 +487,7 @@ export function register(on) {
       children: [
         Text({ dimColor: true, children: ['session-sync'] }),
         ...badgeText(Text),
+        ...bandControls($, Text, Button),
         ...(legacyLeft() ? [Text({ color: 'warning', children: ['古い session-share も入っています (自動同期が二重に動きます)'] })] : []),
         ...(reloadReady()
           ? [Text({ color: 'warning', children: ['v' + pendingVersion() + ' に更新済み (/reload-plugins で反映)'] })]

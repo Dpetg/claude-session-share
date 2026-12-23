@@ -3370,21 +3370,24 @@ def cmd_choices(args):
 
 def cmd_shared(args):
     """このセッションを共有しているか (設定画面の印用)。共有先には問い合わせず、手元のコピーだけを見るので速い。
-    {"setup", "key", "linked", "mode": all/some/none, "on": 共有するか, "stored": 共有先にあるか, "auto"}"""
+    {"setup", "key", "linked", "root": このデバイスのフォルダ, "mode": all/some/none, "on": 共有するか, "stored": 共有先にあるか, "auto"}"""
     cfg = load_json(ccshare_dir() / "config.json", None)
     if not cfg:
         print(json.dumps({"setup": False}))
         return
     path = args.project or os.getcwd()
     key, root = find_project(cfg, path)
+    linked = bool(root)
     if not key and Path(path).is_dir():
         key = default_project_key(path)
-    out = {"setup": True, "key": key, "linked": bool(root), "auto": bool(cfg.get("auto"))}
+        if key:  # 帯から共有を始めるときにリンクするフォルダ (git の一番上)
+            root = run(["git", "rev-parse", "--show-toplevel"], cwd=path, check=False).stdout.strip() or None
+    out = {"setup": True, "key": key, "linked": linked, "root": root, "auto": bool(cfg.get("auto"))}
     if not key:
         out.update(mode="none", on=False, stored=False)
     else:
         opts = store_options(cfg)
-        mode = project_mode(opts, key, bool(root) or project_store(cfg, key).is_dir())
+        mode = project_mode(opts, key, linked or project_store(cfg, key).is_dir())
         sid = args.session or ""
         if mode == "all":
             on = sid not in opts.get("exclude", {}).get("sessions", {}).get(key, [])
