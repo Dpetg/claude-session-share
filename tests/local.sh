@@ -97,4 +97,21 @@ test -f "$STORE/projects/notes/sessions/n1.jsonl" || fail "git ではないフ�
 dev python3 "$S" choices | json '
 m = {x["key"]: x["mode"] for x in s["projects"]}
 assert m == {"example.com/me/app": "all", "notes": "all"}, m' "すべて共有の表示"
+
+# 入力欄の上の帯のボタン: まだリンクしていない git のフォルダの今のセッションを、その場で共有する / やめる
+PB="$T/A/home/work/band"; git clone -q "$T/origin" "$PB"; git -C "$PB" remote set-url origin git@example.com:me/band.git
+mkdir -p "$PB/sub"; conv "$PB" b1 6; conv "$PB" b2 7
+(cd "$PB/sub" && dev python3 "$S" shared --session b2) > "$T/b.json"
+json 'assert s["key"] == "example.com/me/band" and not s["linked"] and s["mode"] == "none" and not s["on"], s
+assert s["root"].endswith("/work/band"), s' "未リンクの git フォルダの印" < "$T/b.json"
+ROOT=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["root"])' "$T/b.json")
+dev python3 "$S" apply '{"sessions": [{"key": "example.com/me/band", "id": "b2", "share": true}], "roots": {"example.com/me/band": "'"$ROOT"'"}}' >/dev/null
+PBS="$STORE/projects/example.com_me_band/sessions"
+test -f "$PBS/b2.jsonl" || fail "帯で共有したセッションが送られていない"
+test ! -e "$PBS/b1.jsonl" || fail "帯で選んでいないセッションまで送られた"
+(cd "$PB" && dev python3 "$S" shared --session b2) | json 'assert s["linked"] and s["on"] and s["stored"] and s["mode"] == "some", s' "帯で共有したあとの印"
+dev python3 "$S" apply '{"sessions": [{"key": "example.com/me/band", "id": "b2", "share": false}], "roots": {}}' >/dev/null
+test ! -e "$PBS/b2.jsonl" || fail "帯で共有をやめたのに共有先に残っている"
+test -f "$T/A/home/.claude/projects/$(enc "$PB")/b2.jsonl" || fail "帯で共有をやめたら手元のセッションまで消えた"
+(cd "$PB" && dev python3 "$S" shared --session b2) | json 'assert not s["on"] and not s["stored"], s' "帯で共有をやめたあとの印"
 echo "OK"

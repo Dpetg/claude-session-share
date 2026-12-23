@@ -301,6 +301,73 @@ test('共有していないセッションには「共有なし」を出す', as
   expect(await ui.find({ type: 'Text', text: '○ このセッションは共有なし' })).toBeDefined()
 })
 
+test('帯のボタンで、このセッションをその場で共有する', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  const shared: Record<string, unknown> = { setup: true, key: 'example.com/me/local', linked: false, root: '/w/local', mode: 'none', on: false, stored: false }
+  stubs(on, calls, { exitCode: 0, stdout: '共有します: セッション sess-1\n', stderr: '' }, undefined, shared)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/local' })
+  await tick()
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await ui.find({ key: 'band-toggle', text: '共有する' })).toBeDefined()
+  Object.assign(shared, { linked: true, mode: 'some', on: true, stored: true })
+  await ui.press({ key: 'band-toggle' })
+  await tick()
+  const apply = calls.find((c) => c.argv.includes('apply'))!
+  expect(JSON.parse(apply.stdin!)).toEqual({ sessions: [{ key: 'example.com/me/local', id: 'sess-1', share: true }], roots: { 'example.com/me/local': '/w/local' } })
+  expect(await ui.find({ type: 'Text', text: '● このセッションは共有済み' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '共有しました' })).toBeDefined()
+  expect(await ui.find({ key: 'band-toggle', text: '共有しない' })).toBeDefined()
+})
+
+test('帯のボタンで共有をやめるときは、共有先から消すことを確かめてからにする', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  const shared: Record<string, unknown> = { setup: true, key: 'example.com/me/demo', linked: true, root: '/w/demo', mode: 'all', on: true, stored: true }
+  stubs(on, calls, undefined, undefined, shared)
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/w/demo' })
+  await tick()
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  await ui.press({ key: 'band-toggle' })
+  await tick()
+  expect(calls.some((c) => c.argv.includes('apply'))).toBe(false)
+  expect(await ui.find({ text: /共有先からこのセッションを消します/ })).toBeDefined()
+  // やめれば何も変えない
+  await ui.press({ key: 'band-cancel' })
+  await tick()
+  expect(await ui.find({ key: 'band-unshare' })).toBeUndefined()
+  expect(calls.some((c) => c.argv.includes('apply'))).toBe(false)
+  await ui.press({ key: 'band-toggle' })
+  await tick()
+  Object.assign(shared, { on: false, stored: false })
+  await ui.press({ key: 'band-unshare' })
+  await tick()
+  const apply = calls.find((c) => c.argv.includes('apply'))!
+  expect(JSON.parse(apply.stdin!).sessions).toEqual([{ key: 'example.com/me/demo', id: 'sess-1', share: false }])
+  expect(await ui.find({ type: 'Text', text: '○ このセッションは共有なし' })).toBeDefined()
+  expect(await ui.find({ key: 'band-toggle', text: '共有する' })).toBeDefined()
+})
+
+test('帯での切り替えに失敗したら、理由を帯に出す', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls, { exitCode: 1, stdout: '', stderr: 'ccshare: 共有先に送れませんでした\n詳しい理由' }, undefined, { setup: true, key: 'example.com/me/local', linked: true, root: '/w/local', mode: 'none', on: false, stored: false })
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/local' })
+  await tick()
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await ui.press({ key: 'band-toggle' })
+  await tick()
+  expect(await ui.find({ type: 'Text', text: '切り替えられませんでした: 共有先に送れませんでした' })).toBeDefined()
+  expect(await ui.find({ key: 'band-toggle', text: '共有する' })).toBeDefined()
+})
+
+test('git の外など、作業フォルダが決まらないセッションには切り替えボタンを出さない', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls, undefined, undefined, { setup: true, key: null, linked: false, root: null, mode: 'none', on: false, stored: false })
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/tmp' })
+  await tick()
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: '○ このセッションは共有なし' })).toBeDefined()
+  expect(await ui.find({ key: 'band-toggle' })).toBeUndefined()
+})
+
 test('保存している間はインジケーターを出す', async ($, on) => {
   const calls: { argv: readonly string[]; stdin?: string }[] = []
   let release = () => {}
